@@ -21,14 +21,19 @@ from .const import (
     CONF_COUNTRY_CODE,
     CONF_DEVICE_ID,
     CONF_ECODE,
+    CONF_NETWORK_ACCESS,
     CONF_PARTNER,
     CONF_SID,
+    CONF_SNAPSHOT_INTERVAL,
     CONF_TALKBACK,
     CONF_UID,
     DEFAULT_BRIDGE_HOST,
     DEFAULT_BRIDGE_PORT,
+    DEFAULT_NETWORK_ACCESS,
+    DEFAULT_SNAPSHOT_INTERVAL,
     DEFAULT_TALKBACK,
     DOMAIN,
+    MAX_SNAPSHOT_INTERVAL,
 )
 from .region import (
     COUNTRY_ROUTING,
@@ -101,7 +106,7 @@ class PhilipsAventConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             token_data["pbKey"],
         )
 
-        # First login attempt — expected to come back asking for MFA
+        # First login attempt - expected to come back asking for MFA
         try:
             await api.login_password(email, encrypted, token_data["token"], mfa_code="")
         except TuyaAPIError as e:
@@ -404,7 +409,10 @@ class PhilipsAventOptionsFlowHandler(config_entries.OptionsFlowWithReload):
 
         current_port = self.config_entry.options.get(CONF_BRIDGE_PORT, DEFAULT_BRIDGE_PORT)
         current_host = self.config_entry.options.get(CONF_BRIDGE_HOST, DEFAULT_BRIDGE_HOST)
+        current_interval = self.config_entry.options.get(CONF_SNAPSHOT_INTERVAL, DEFAULT_SNAPSHOT_INTERVAL)
         current_talkback = self.config_entry.options.get(CONF_TALKBACK, DEFAULT_TALKBACK)
+
+        current_access = self.config_entry.options.get(CONF_NETWORK_ACCESS, DEFAULT_NETWORK_ACCESS)
 
         return self.async_show_form(
             step_id="init",
@@ -412,7 +420,11 @@ class PhilipsAventOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 {
                     vol.Optional(CONF_BRIDGE_HOST, default=current_host): str,
                     vol.Optional(CONF_BRIDGE_PORT, default=current_port): vol.All(int, vol.Range(min=1024, max=65535)),
+                    vol.Optional(CONF_NETWORK_ACCESS, default=current_access): bool,
                     vol.Optional(CONF_TALKBACK, default=current_talkback): bool,
+                    vol.Optional(CONF_SNAPSHOT_INTERVAL, default=current_interval): vol.All(
+                        int, vol.Range(min=0, max=MAX_SNAPSHOT_INTERVAL)
+                    ),
                 }
             ),
         )

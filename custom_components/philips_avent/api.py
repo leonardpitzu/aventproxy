@@ -86,6 +86,10 @@ class TuyaAPIError(Exception):
         super().__init__(f"{code}: {message}")
 
 
+# Without internet a request fails at once or not at all; aiohttp would wait five
+# minutes for the second kind.
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
+
 # Codes that mean the stored session is no longer usable, so the entry has to
 # re-authenticate rather than retry.
 AUTH_ERROR_CODES = ("SID_INVALID", "USER_SESSION_LOSS")
@@ -181,6 +185,7 @@ class PhilipsAventAPI:
                 "User-Agent": "Thing-UA=APP/Android/1.8.0/SDK/6.7.0",
                 "Content-Type": "application/x-www-form-urlencoded",
             },
+            timeout=REQUEST_TIMEOUT,
         ) as resp:
             result = await resp.json(content_type=None)
         if not result.get("success"):

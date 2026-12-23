@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"syscall"
@@ -84,6 +85,11 @@ type streamState struct {
 	snapshot []*RTPClient
 }
 
+// tcpWriteTimeout bounds one write to an interleaved client. Without it a client
+// that stops reading blocks the picture for every other one. A variable so tests
+// can shorten it.
+var tcpWriteTimeout = 5 * time.Second
+
 type RTPForwarder struct {
 	mutex   sync.RWMutex
 	clients map[string]*RTPClient
@@ -91,6 +97,7 @@ type RTPForwarder struct {
 	video streamState
 	audio streamState
 
+	// OnBackchannelAudio takes what a client says, nil when nobody listens.
 	OnBackchannelAudio func(*rtp.Packet)
 }
 
@@ -240,7 +247,7 @@ func (rf *RTPForwarder) SetupUDPBackchannel(sessionID string, clientPort int) (i
 	client.backchannelRTCPListener = portPair.RTCPListener
 	client.backchannelServerPort = portPair.RTPPort
 
-	go rf.handleUDPBackchannelRTP(sessionID, client.backchannelListener)
+	go rf.handleUDPBackchannelRTP(sessionID, client.udpPeer(), client.backchannelListener)
 	go drainUDP(client.backchannelRTCPListener)
 
 	core.Logger.Trace().Msgf("Setup UDP backchannel for client %s (client ports:%d-%d, server ports:%d-%d)",
@@ -276,6 +283,20 @@ func (rf *RTPForwarder) AddTCPClient(sessionID string, conn net.Conn, videoRTPCh
 	return nil
 }
 
+// udpPeer is the address this client's media goes to, nil before it set up a
+// track.
+func (c *RTPClient) udpPeer() net.IP {
+	for _, conn := range []*net.UDPConn{c.videoConn, c.audioConn} {
+		if conn == nil {
+			continue
+		}
+		if addr, ok := conn.RemoteAddr().(*net.UDPAddr); ok {
+			return addr.IP
+		}
+	}
+	return nil
+}
+
 func (c *RTPClient) close() {
 	for _, conn := range []*net.UDPConn{c.videoConn, c.audioConn, c.backchannelListener, c.backchannelRTCPListener} {
 		if conn != nil {
@@ -302,6 +323,11 @@ func (rf *RTPForwarder) dropClients(sessionIDs []string) {
 	for _, id := range sessionIDs {
 		if client, exists := rf.clients[id]; exists {
 			client.close()
+			if client.tcpConn != nil {
+				// A write that timed out may have left half a packet behind, and
+				// the client has to notice so that it reconnects.
+				client.tcpConn.Close()
+			}
 			delete(rf.clients, id)
 			core.Logger.Info().Msgf("Removing dead RTP client %s", id)
 		}
@@ -322,12 +348,14 @@ func (rf *RTPForwarder) snapshotClients(into []*RTPClient) []*RTPClient {
 }
 
 // isDeadClientError reports whether the peer is gone for good, as opposed to a
-// transient write failure worth logging. A UDP peer that has closed its socket
+// transient write failure worth logging. A TCP client that stopped reading runs
+// into tcpWriteTimeout and is as good as gone. A UDP peer that has closed its socket
 // reports ECONNREFUSED from the ICMP reply, once per packet until it is dropped.
 func isDeadClientError(err error) bool {
 	return errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
 		errors.Is(err, net.ErrClosed)
 }
 
@@ -525,7 +553,9 @@ func (rf *RTPForwarder) forward(s *streamState, packet *rtp.Packet, dir directio
 			buf[1] = dir.channel(client)
 			buf[2] = byte(len(rtpData) >> 8)
 			buf[3] = byte(len(rtpData))
-			_, writeErr = client.tcpConn.Write(buf)
+			if writeErr = client.tcpConn.SetWriteDeadline(time.Now().Add(tcpWriteTimeout)); writeErr == nil {
+				_, writeErr = client.tcpConn.Write(buf)
+			}
 		}
 
 		switch {
@@ -564,13 +594,16 @@ func (rf *RTPForwarder) Stop() {
 	core.Logger.Trace().Msg("RTPForwarder stopped and all clients cleared")
 }
 
-func (rf *RTPForwarder) handleUDPBackchannelRTP(sessionID string, listener *net.UDPConn) {
+// handleUDPBackchannelRTP passes on what the client says. The port is open to
+// the whole network and this audio comes out of the monitor's speaker, so only
+// packets from the client's own address count.
+func (rf *RTPForwarder) handleUDPBackchannelRTP(sessionID string, peer net.IP, listener *net.UDPConn) {
 	defer listener.Close()
 
 	buffer := make([]byte, 1500)
 
 	for {
-		n, _, err := listener.ReadFromUDP(buffer)
+		n, from, err := listener.ReadFromUDP(buffer)
 		if err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				core.Logger.Error().Err(err).Msgf("Error reading UDP RTP backchannel for client %s", sessionID)
@@ -578,7 +611,7 @@ func (rf *RTPForwarder) handleUDPBackchannelRTP(sessionID string, listener *net.
 			return
 		}
 
-		if rf.OnBackchannelAudio == nil {
+		if rf.OnBackchannelAudio == nil || !from.IP.Equal(peer) {
 			continue
 		}
 

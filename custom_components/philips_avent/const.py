@@ -32,12 +32,14 @@ TUYA_DEFAULT_COUNTRY_CODE = "39"
 # m1.tuyaus.com for American ones) and the bridge connects to that.
 TUYA_MQTT_PORT = 8883
 
-# Device model naming (issue #42). The Tuya productId does not distinguish
-# models within the SCD9xx family — the same id ("selj2idknqhjnids") has been
-# reported by both SCD951 and SCD953/26 units — so the displayed model stays
-# generic. Add an entry here only when a productId is confirmed to belong to
-# exactly one model.
-PRODUCT_ID_TO_MODEL: dict[str, str] = {}
+# Models the Philips app lists next to each Tuya productId (issue #42). One id
+# covers several models, so all of them are named. An id the app lists for
+# unrelated models (`kzm54lhabeeucq5a`) stays out and gets the generic name.
+PRODUCT_ID_TO_MODEL: dict[str, str] = {
+    "selj2idknqhjnids": "Avent SCD951/SCD953",
+    "7d9t0rygsm7ztnww": "Avent SCD971/SCD973/SCD974",
+    "3l0hsxadkjdhijpi": "Avent SCD641/SCD643",
+}
 DEFAULT_MODEL = "Avent Baby Monitor"
 
 # DPS codes
@@ -46,6 +48,7 @@ DPS_BRIGHTNESS = "158"
 DPS_LIGHT_COLOR = "204"
 DPS_LIGHT_TIMER = "240"
 DPS_LIGHT_TIMER_SWITCH = "241"
+DPS_LIGHT_TIMER_LENGTH = "242"  # the set length again, 0 once the timer ended
 DPS_TEMPERATURE = "207"
 DPS_TEMPERATURE_F = "208"
 DPS_MOTION_SWITCH = "134"
@@ -53,11 +56,14 @@ DPS_MOTION_SENSITIVITY = "106"
 DPS_SOUND_SWITCH = "139"
 DPS_SOUND_SENSITIVITY = "140"
 DPS_LULLABY_CONTROL = "201"
+DPS_LULLABY_PLAY = "202"  # the track to play
+DPS_LULLABY_CURRENT = "248"  # the track it plays, or played last
 DPS_LULLABY_VOLUME = "209"
 DPS_LULLABY_MODE = "203"
 DPS_LULLABY_STATE = "246"
 DPS_LULLABY_TIMER_SWITCH = "243"
 DPS_LULLABY_TIMER = "244"
+DPS_LULLABY_TIMER_LENGTH = "245"  # the set length again, 0 once the timer ended
 DPS_PRIVACY_MODE = "237"
 DPS_POWER_STATUS = "205"
 DPS_FLIP = "102"
@@ -79,27 +85,11 @@ DPS_DECIBEL_EVENT = "141"
 DPS_ALARM_RECORD = "212"
 # SenseIQ (issue #74), named by the device schema as `sleepiq_status` and
 # `sleep_session_data`. Computed on the camera and pushed over the LAN while it
-# is switched on in the app. See senseiq.py for both payloads.
+# is switched on in the app. See senseiq.py for both payloads. The switch itself
+# is in the LAN DP_QUERY set, so whether SenseIQ is on is known without the cloud.
+DPS_SENSEIQ_SWITCH = "1"
 DPS_BREATHING = "3"
 DPS_SLEEP_SESSION = "4"
-
-LULLABY_TRACK_MAP = {
-    3542154: ("Baa Baa Black Sheep", "lullabies"),
-    3542155: ("Brahms' Lullaby", "lullabies"),
-    3542156: ("Rock-a-Bye Baby", "lullabies"),
-    3542157: ("Golden Slumbers", "lullabies"),
-    3542158: ("Hush Little Baby", "lullabies"),
-    3542159: ("Mother's Shh", "noise"),
-    3542160: ("Calming River", "noise"),
-    3542161: ("Heartbeat", "noise"),
-    3542162: ("Vacuum Cleaner", "noise"),
-    3542163: ("White Noise", "noise"),
-    3542164: ("Garden Bird Song", "nature_sounds"),
-    3542165: ("Valley Wind", "nature_sounds"),
-    3542166: ("Ocean Shore", "nature_sounds"),
-    3542167: ("Night-time Nature", "nature_sounds"),
-    3542168: ("Rain Shower", "nature_sounds"),
-}
 
 TIMER_OPTIONS = {
     "Off": 0,
@@ -111,9 +101,6 @@ TIMER_OPTIONS = {
     "90 min": 5400,
 }
 TIMER_SECONDS_TO_LABEL = {v: k for k, v in TIMER_OPTIONS.items()}
-
-LULLABY_TRACKS = [name for name, _ in LULLABY_TRACK_MAP.values()]
-LULLABY_ID_BY_NAME = {name: tid for tid, (name, _) in LULLABY_TRACK_MAP.items()}
 
 CONF_SID = "sid"
 CONF_API_HOST = "api_host"
@@ -129,11 +116,21 @@ CONF_BRIDGE_PORT = "bridge_port"
 DEFAULT_BRIDGE_PORT = 38554
 CONF_BRIDGE_HOST = "bridge_host"
 DEFAULT_BRIDGE_HOST = "localhost"
-# Two-way audio. Off by default: asking the camera for it makes the monitor stop
-# a playing lullaby and restart it with a fresh timer when the stream closes
-# (issue #72), so listening must not imply talking.
+# Two-way audio: whether a client may talk through the monitor. Off by default:
+# opening the speaker makes the monitor stop a playing lullaby and restart it
+# with a fresh timer afterwards (issue #72).
 CONF_TALKBACK = "talkback"
 DEFAULT_TALKBACK = False
+# Whether other devices may open the bridge app's RTSP stream. It has no
+# password, so only Home Assistant's own machine can unless this is on.
+CONF_NETWORK_ACCESS = "network_access"
+DEFAULT_NETWORK_ACCESS = False
+# Minutes a snapshot is reused before a new one is taken; 0 takes one every time.
+# A snapshot starts the monitor's stream when nobody is watching, and dashboards
+# and HomeKit ask for one every few seconds.
+CONF_SNAPSHOT_INTERVAL = "snapshot_interval"
+DEFAULT_SNAPSHOT_INTERVAL = 0
+MAX_SNAPSHOT_INTERVAL = 1440
 
 
 def sanitize_rtsp_path(name: str, cam_id: str) -> str:
@@ -145,7 +142,7 @@ def sanitize_rtsp_path(name: str, cam_id: str) -> str:
     caller composes the URL.
 
     Mirrors `pkg/storage/path.go::SanitizeRTSPPath` in the Go bridge. The two
-    helpers MUST stay in sync — they determine whether the integration's RTSP
+    helpers MUST stay in sync - they determine whether the integration's RTSP
     URL matches the path the bridge serves.
     """
     safe = name.replace(" ", "_").replace("/", "_").replace("\\", "_")

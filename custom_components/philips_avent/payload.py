@@ -16,6 +16,17 @@ def bridge_runs_as_app(bridge_host: str | None) -> bool:
     return (bridge_host or "").strip().lower() in LOCAL_BRIDGE_HOSTS
 
 
+def bridge_bind_address(bridge_host: str | None, *, network_access: bool) -> str:
+    """The address the bridge app listens on, empty for every interface.
+
+    The stream has no password, so by default only this machine can open it. It
+    follows the configured host, or Home Assistant itself could not connect.
+    """
+    if network_access:
+        return ""
+    return "::1" if (bridge_host or "").strip() == "::1" else "127.0.0.1"
+
+
 def bridge_app_action(current: dict, desired: dict, *, running: bool) -> str | None:
     """What the bridge app needs once its options are set to `desired`.
 
@@ -83,6 +94,7 @@ def build_bridge_config(
     cameras: list,
     uid: str = "",
     talkback: bool = False,
+    bind: str = "127.0.0.1",
 ) -> dict:
     """Build the bridge app's options.
 
@@ -90,9 +102,9 @@ def build_bridge_config(
     in the app's ``config.yaml`` schema: the Supervisor drops options it has no
     schema entry for. `api_host` carries the
     data center the account was logged into, because a Tuya session is rejected
-    by any other host (issues #44, #58). `talkback` asks the camera for two-way
-    audio, which the monitor answers by stopping a playing lullaby, so it
-    defaults to off (issue #72).
+    by any other host (issues #44, #58). `talkback` lets clients
+    talk, which the monitor answers by stopping a playing lullaby, so it
+    defaults to off (issue #72). `bind` comes from `bridge_bind_address`.
     """
     return {
         "signing_key": signing_key,
@@ -106,6 +118,7 @@ def build_bridge_config(
         "uid": uid,
         "talkback": talkback,
         "bridge_port": bridge_port,
+        "bind": bind,
         "cameras": build_cameras_payload(cameras),
     }
 
@@ -119,7 +132,7 @@ def build_cameras_payload(cameras: list) -> list:
     - in-memory shape from async_setup_entry: ``{"deviceId", "deviceName", "productId"}``
 
     Returns a list of ``{"camera_id", "camera_name", "product_id", "local_key",
-    "password"}`` dicts — the contract consumed by the Go bridge in
+    "password"}`` dicts, the contract consumed by the Go bridge in
     ``cmd/addon/addon.go``. `local_key` and `password` are what the LAN path
     needs: the monitor's P2P login is ``md5(password + "||" + local_key)``, so
     without both the bridge can only reach the camera through the cloud.

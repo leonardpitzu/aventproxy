@@ -53,6 +53,10 @@ func (m *MQTTManager) connect(deviceId string) (*tuya.MQTTClient, error) {
 		return nil, fmt.Errorf("failed to get user info: %w", err)
 	}
 
+	// The account names itself here; the broker wants this id, and the one the
+	// configuration carries can be missing.
+	m.mobileClient.UID = userInfo.ID
+
 	ecode := m.mobileClient.Ecode
 	uid := m.mobileClient.UID
 	mqttDerived := m.mobileClient.DeriveMQTTConfig(ecode)

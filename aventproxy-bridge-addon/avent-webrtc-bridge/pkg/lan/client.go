@@ -3,17 +3,38 @@ package lan
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	kcp "github.com/xtaci/kcp-go/v5"
 )
+
+// mediaTimeout is how long a stream may go without a single video or audio
+// message before it counts as over. A monitor that loses power or its Wi-Fi
+// says nothing, so silence is the only sign. A variable so tests can shorten it.
+var mediaTimeout = 10 * time.Second
+
+// sessionReadTimeout only bounds one read of the control session; running into
+// it means the monitor had nothing to say.
+const sessionReadTimeout = time.Minute
+
+// discoverTimeout covers two of the monitor's broadcasts, about 5 s apart.
+const discoverTimeout = 12 * time.Second
+
+// ErrNoMedia ends a stream whose monitor stopped sending, or never began.
+var ErrNoMedia = errors.New("lan: no video or audio from the monitor")
+
+// errDisconnected ends a stream the monitor itself hung up on.
+var errDisconnected = errors.New("lan: the monitor ended the session")
 
 // Client streams from one monitor over the local network, without the cloud.
 //
@@ -27,6 +48,9 @@ type Client struct {
 	UID      string
 	// IP skips discovery when Home Assistant already resolved the monitor.
 	IP string
+	// Clarity is the picture quality to ask for, ClarityStandard unless changed
+	// before Start.
+	Clarity uint32
 
 	// OnRawMedia receives every decrypted media message, headers included,
 	// before anything is made of it. The framing above the payload can only be
@@ -37,14 +61,27 @@ type Client struct {
 	session *Session
 	sock    *net.UDPConn
 	router  *packetRouter
-	// stream carries control messages, media the video and audio.
+	peer    *net.UDPAddr
+	aesKey  []byte
+	// stream carries control messages, media everything else by conversation id:
+	// the video and audio, and the voice of a talk.
 	stream *kcp.UDPSession
-	media  []*kcp.UDPSession
+	media  map[uint32]*kcp.UDPSession
+	talk   talkState
 
 	mu      sync.Mutex
 	closed  bool
 	onFrame func(*VideoFrame)
 	onAudio func(*AudioFrame)
+
+	// firstMedia closes when the monitor starts sending. ended closes when the
+	// stream is over; endErr is set before that and is nil after a Close.
+	firstMedia chan struct{}
+	firstOnce  sync.Once
+	ended      chan struct{}
+	endOnce    sync.Once
+	endErr     error
+	lastMedia  atomic.Int64 // Unix nanoseconds
 
 	statsMu sync.Mutex
 	stats   Stats
@@ -130,29 +167,142 @@ func NewClient(deviceID, localKey, password, uid, ip string, onFrame func(*Video
 		Password: password,
 		UID:      uid,
 		IP:       ip,
+		Clarity:  ClarityStandard,
 		onFrame:  onFrame,
 		onAudio:  onAudio,
+		media:    map[uint32]*kcp.UDPSession{},
+
+		firstMedia: make(chan struct{}),
+		ended:      make(chan struct{}),
+	}
+}
+
+// end records why the stream is over. Only the first reason counts.
+func (c *Client) end(err error) {
+	c.endOnce.Do(func() {
+		c.endErr = err
+		close(c.ended)
+	})
+}
+
+// WaitMedia blocks until the monitor sends its first video or audio. A session
+// that negotiates but stays silent returns an error wrapping ErrNoMedia, so the
+// caller can try another way to reach the monitor.
+func (c *Client) WaitMedia() error {
+	select {
+	case <-c.firstMedia:
+		return nil
+	case <-c.ended:
+		if c.endErr != nil {
+			return c.endErr
+		}
+		return errors.New("lan: closed before any media arrived")
+	}
+}
+
+// WaitEnd blocks until the stream is over and says why, nil after a Close.
+func (c *Client) WaitEnd() error {
+	<-c.ended
+	return c.endErr
+}
+
+// sawMedia notes that the monitor is still sending.
+func (c *Client) sawMedia() {
+	c.lastMedia.Store(time.Now().UnixNano())
+	c.firstOnce.Do(func() { close(c.firstMedia) })
+}
+
+// watchMedia ends the stream once the monitor has been silent for mediaTimeout.
+func (c *Client) watchMedia(ctx context.Context) {
+	c.lastMedia.Store(time.Now().UnixNano())
+	ticker := time.NewTicker(mediaTimeout / 10)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.ended:
+			return
+		case <-ticker.C:
+			if silent := time.Since(time.Unix(0, c.lastMedia.Load())); silent > mediaTimeout {
+				c.end(fmt.Errorf("%w for %s", ErrNoMedia, mediaTimeout))
+				return
+			}
+		}
+	}
+}
+
+// readSession keeps the control session read once the stream runs. The monitor
+// pushes its state there as well, and unread it would fill the socket. A
+// disconnect for this session ends the stream; a lost connection does not,
+// because the media does not travel on it and watchMedia judges that.
+func (c *Client) readSession(sessionID string) {
+	for {
+		h, payload, err := c.session.Recv(sessionReadTimeout)
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				continue
+			}
+			var opErr *net.OpError
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.As(err, &opErr) {
+				debugf("lan: control session over: %v", err)
+				return
+			}
+			debugf("lan: unreadable control frame: %v", err)
+			continue
+		}
+		if h.Cmd != CmdIPCLan302 {
+			continue
+		}
+		var frame SignalFrame
+		if err := json.Unmarshal(StripRetcode(payload), &frame); err != nil {
+			continue // acknowledgements are not JSON
+		}
+		if frame.Header.Type == TypeDisconnect && frame.Header.SessionID == sessionID {
+			c.end(errDisconnected)
+			return
+		}
 	}
 }
 
 var candidateRE = regexp.MustCompile(`candidate:(\S+) (\d+) (\S+) (\d+) (\S+) (\d+) typ (\S+)`)
 
-// Start discovers the monitor, negotiates a session and begins streaming.
-func (c *Client) Start(ctx context.Context) error {
-	ip := c.IP
-	if ip == "" {
-		dev, err := Discover(c.DeviceID, 12*time.Second)
-		if err != nil {
-			return err
+// Variables so tests can stand in for the network.
+var (
+	discover = Discover
+	dial     = Dial
+)
+
+// connect opens the control session and returns the monitor's address. A known
+// address is tried first and is only a hint: a router hands out a new one while
+// the bridge runs, and the monitor's own broadcast then tells where it went.
+func (c *Client) connect() (string, error) {
+	var knownErr error
+	if c.IP != "" {
+		if c.session, knownErr = dial(c.IP, c.DeviceID, c.LocalKey); knownErr == nil {
+			return c.IP, nil
 		}
-		if dev.Protocol < 3.5 {
-			return fmt.Errorf("lan: %s announces protocol %.1f, local streaming needs 3.5", c.DeviceID, dev.Protocol)
-		}
-		ip = dev.IP
+		debugf("lan: %s does not answer at its known address, looking for it: %v", c.DeviceID, knownErr)
 	}
 
-	var err error
-	c.session, err = Dial(ip, c.DeviceID, c.LocalKey)
+	dev, err := discover(c.DeviceID, discoverTimeout)
+	if err != nil {
+		return "", errors.Join(knownErr, err)
+	}
+	if dev.Protocol < 3.5 {
+		return "", fmt.Errorf("lan: %s announces protocol %.1f, local streaming needs 3.5", c.DeviceID, dev.Protocol)
+	}
+	if dev.IP == c.IP {
+		return "", knownErr // it is there, and refuses us
+	}
+	c.session, err = dial(dev.IP, c.DeviceID, c.LocalKey)
+	return dev.IP, err
+}
+
+// Start finds the monitor, negotiates a session and begins streaming.
+func (c *Client) Start(ctx context.Context) error {
+	ip, err := c.connect()
 	if err != nil {
 		return err
 	}
@@ -204,46 +354,75 @@ func (c *Client) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.stream = control
-	if err := c.login(aesKey); err != nil {
+	c.stream, c.peer, c.aesKey = control, peer, aesKey
+	go c.readControl() // before the login, whose answers a talk needs
+	if err := c.login(); err != nil {
 		return err
 	}
-	go c.attachMedia(ctx, peer, aesKey)
+	go c.attachMedia(ctx)
 	go c.keepAlive(ctx)
+	go c.readSession(offer.SessionID)
+	go c.watchMedia(ctx)
 	return nil
+}
+
+// readControl takes in what the monitor says on the control conversation, until
+// Close ends the read.
+func (c *Client) readControl() {
+	buf := make([]byte, 65535)
+	for {
+		n, err := c.stream.Read(buf)
+		if err != nil {
+			return
+		}
+		if msg, err := open(c.aesKey, buf[:n]); err == nil {
+			c.talk.onControl(msg)
+		}
+	}
 }
 
 // attachMedia starts a reader for each conversation the monitor opens.
 //
 // Which id carries the video is not fixed: it has been seen as 1 and as 2 on
 // the same camera, so the session follows whatever arrives.
-func (c *Client) attachMedia(ctx context.Context, peer *net.UDPAddr, aesKey []byte) {
+func (c *Client) attachMedia(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-c.ended:
 			return
 		case conv := <-c.router.opened:
 			if conv == convControl {
 				continue
 			}
-			stream, err := newKCP(c.router, conv, peer)
-			if err != nil {
+			if _, err := c.conversation(conv); err != nil {
 				debugf("lan: conversation %d could not be opened: %v", conv, err)
 				continue
 			}
-			c.mu.Lock()
-			closed := c.closed
-			if !closed {
-				c.media = append(c.media, stream)
-			}
-			c.mu.Unlock()
-			if closed {
-				stream.Close()
-				return
-			}
-			go c.readLoop(ctx, stream, aesKey)
+			c.talk.sawConversation(conv)
 		}
 	}
+}
+
+// conversation returns the conversation with this id. Whichever side uses it
+// first, the monitor or a talk, it is opened once and read from then on.
+func (c *Client) conversation(conv uint32) (*kcp.UDPSession, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if stream, ok := c.media[conv]; ok {
+		return stream, nil
+	}
+	if c.closed {
+		return nil, net.ErrClosed
+	}
+	stream, err := newKCP(c.router, conv, c.peer)
+	if err != nil {
+		return nil, err
+	}
+	c.media[conv] = stream
+	go c.readLoop(stream)
+	return stream, nil
 }
 
 // collectAnswer waits for the monitor's answer and its first host candidate.
@@ -277,13 +456,13 @@ func (c *Client) collectAnswer(offer *Offer) (remote iceCreds, aesKey []byte, pe
 	return iceCreds{}, nil, nil, errors.New("lan: monitor never completed the answer")
 }
 
-func (c *Client) login(aesKey []byte) error {
-	msgs, err := startupSequence(LoginToken(c.Password, c.LocalKey))
+func (c *Client) login() error {
+	msgs, err := startupSequence(LoginToken(c.Password, c.LocalKey), c.Clarity)
 	if err != nil {
 		return err
 	}
 	for _, msg := range msgs {
-		sealed, err := seal(aesKey, msg)
+		sealed, err := seal(c.aesKey, msg)
 		if err != nil {
 			return err
 		}
@@ -295,21 +474,17 @@ func (c *Client) login(aesKey []byte) error {
 	return nil
 }
 
-func (c *Client) readLoop(ctx context.Context, stream *kcp.UDPSession, aesKey []byte) {
+func (c *Client) readLoop(stream *kcp.UDPSession) {
 	buf := make([]byte, 65535)
 	for {
-		if ctx.Err() != nil {
-			return
-		}
-		if err := stream.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
-			return
-		}
+		// No deadline: a conversation may pause and carry on, and Close ends the
+		// read. Silence on all of them is what watchMedia looks for.
 		n, err := stream.Read(buf)
 		if err != nil {
 			return
 		}
 		c.count(&c.stats.Reads)
-		msg, err := open(aesKey, buf[:n])
+		msg, err := open(c.aesKey, buf[:n])
 		if err != nil {
 			c.count(&c.stats.OpenErrors)
 			continue
@@ -329,6 +504,7 @@ func (c *Client) readLoop(ctx context.Context, stream *kcp.UDPSession, aesKey []
 		}
 		switch cmd {
 		case CmdMediaVideo:
+			c.sawMedia()
 			c.count(&c.stats.Video)
 			c.sample(msg, len(payload), payload)
 			if c.onFrame != nil {
@@ -336,6 +512,7 @@ func (c *Client) readLoop(ctx context.Context, stream *kcp.UDPSession, aesKey []
 				c.onFrame(parseVideo(msg, ts, payload))
 			}
 		case CmdMediaAudio:
+			c.sawMedia()
 			c.count(&c.stats.Audio)
 			if c.onAudio != nil {
 				c.onAudio(parseAudio(msg, ts, payload))
@@ -370,6 +547,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.end(nil)
 	if c.stream != nil {
 		c.stream.Close()
 	}

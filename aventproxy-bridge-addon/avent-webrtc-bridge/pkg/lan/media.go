@@ -36,9 +36,20 @@ const (
 	descOffset = 24
 )
 
+// Picture qualities the monitor's clarity command takes. HD is 1080p on the
+// models that have it; what others answer is not established.
+const (
+	ClarityStandard uint32 = 2
+	ClarityHD       uint32 = 4
+)
+
+// clarityMessage is the index in startupMessages of the clarity command, whose
+// last four bytes are the quality.
+const clarityMessage = 2
+
 // startupMessages are the control messages the app sends straight after the
 // login to make the monitor start streaming. They carry no session-specific
-// data, so they are replayed verbatim.
+// data, so they are replayed verbatim, except for the picture quality.
 var startupMessages = []string{
 	"7856341200000000000000000a0000000400000000000100",
 	"785634120200000000000000020000000400000000000000",
@@ -201,13 +212,17 @@ func parseAudio(msg []byte, ts uint64, payload []byte) *AudioFrame {
 	}
 }
 
-// startupSequence returns the login followed by the stream-start messages.
-func startupSequence(token string) ([][]byte, error) {
+// startupSequence returns the login followed by the stream-start messages,
+// asking for the given picture quality.
+func startupSequence(token string, clarity uint32) ([][]byte, error) {
 	out := [][]byte{buildLogin(token)}
-	for _, h := range startupMessages {
+	for i, h := range startupMessages {
 		raw, err := hex.DecodeString(h)
 		if err != nil {
 			return nil, fmt.Errorf("lan: bad startup template: %w", err)
+		}
+		if i == clarityMessage {
+			binary.LittleEndian.PutUint32(raw[len(raw)-4:], clarity)
 		}
 		out = append(out, raw)
 	}

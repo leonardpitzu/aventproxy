@@ -35,7 +35,7 @@ class FakeSession:
         self.calls = []
         self._payload = payload or {"success": True, "result": {"ok": True}}
 
-    def post(self, url, data=None, headers=None):
+    def post(self, url, data=None, headers=None, timeout=None):
         self.calls.append({"url": url, "data": data, "headers": headers})
         return FakeResponse(self._payload)
 

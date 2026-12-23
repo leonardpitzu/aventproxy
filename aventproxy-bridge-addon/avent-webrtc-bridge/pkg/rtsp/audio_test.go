@@ -30,7 +30,7 @@ func TestExpandersAgreeWithTheReference(t *testing.T) {
 
 func TestPCMByteOrderIsSwapped(t *testing.T) {
 	// -2 and 300 little-endian, which RTP L16 wants the other way round.
-	got := pcmLEtoBE([]byte{0xfe, 0xff, 0x2c, 0x01})
+	got := pcmSwapBytes([]byte{0xfe, 0xff, 0x2c, 0x01})
 	if want := []byte{0xff, 0xfe, 0x01, 0x2c}; string(got) != string(want) {
 		t.Fatalf("got % x, want % x", got, want)
 	}
@@ -43,7 +43,7 @@ func TestPCMByteOrderIsSwapped(t *testing.T) {
 
 // A trailing odd byte is not half a sample; it must not be emitted.
 func TestPCMByteOrderDropsAStrayByte(t *testing.T) {
-	if got := pcmLEtoBE([]byte{0x01, 0x02, 0x03}); len(got) != 2 {
+	if got := pcmSwapBytes([]byte{0x01, 0x02, 0x03}); len(got) != 2 {
 		t.Fatalf("got %d bytes, want 2", len(got))
 	}
 }

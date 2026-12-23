@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"avent-webrtc-bridge/pkg/core"
+	"avent-webrtc-bridge/pkg/lan"
 	"avent-webrtc-bridge/pkg/storage"
 	"avent-webrtc-bridge/pkg/tuya"
 )
@@ -32,6 +34,9 @@ func reuseAddrControl(network, address string, c syscall.RawConn) error {
 }
 
 type RTSPServer struct {
+	// Host is the address to listen on, empty for every interface. The stream
+	// has no password, so whoever can reach the port can watch.
+	Host           string
 	port           int
 	listener       net.Listener
 	storageManager *storage.StorageManager
@@ -45,9 +50,13 @@ type RTSPServer struct {
 	MobileClient *tuya.MobileSDKClient
 	mqttManager  *MQTTManager
 
-	// Talkback asks the camera for two-way audio on every stream. Off by
-	// default; see WebRTCBridge.Talkback and issue #72.
+	// Talkback lets clients talk: the description then offers a return channel,
+	// and audio on it opens the monitor's speaker (talk.go). Off by default.
 	Talkback bool
+
+	// standardOnly holds the ids of monitors that sent nothing when asked for
+	// HD but did at the standard quality, so the wait happens once per run.
+	standardOnly sync.Map
 }
 
 type RTSPClient struct {
@@ -80,12 +89,20 @@ type CameraStream struct {
 	// lanBridge streams without the cloud when the camera has LAN credentials.
 	// It shares the WebRTC bridge's forwarder so RTSP clients are unaffected by
 	// which path is in use.
-	lanBridge    *LANBridge
+	lanBridge *LANBridge
+	talker    *talker
+	// talkFailedOn is the local session a talk failed on, see openTalk.
+	talkFailedOn *LANBridge
 	clients      map[string]*RTSPClient
 	mutex        sync.RWMutex
 	connecting   bool
 	active       bool
 	lastActivity time.Time
+
+	// startID numbers the attempts to start this stream. Starting takes many
+	// seconds without the lock, so an attempt checks that it is still the
+	// current one before it changes anything.
+	startID int
 
 	// handlingError prevents re-entrant OnError from PeerConnection.Close during teardown.
 	handlingError bool
@@ -104,6 +121,8 @@ type CameraStream struct {
 
 	// startStreamOverride, if set, replaces startStream (tests only).
 	startStreamOverride func()
+	// cloudTalkOverride, if set, replaces the cloud's way to talk (tests only).
+	cloudTalkOverride func(ctx context.Context) (talkSession, error)
 }
 
 type ServerConfig struct {
@@ -135,7 +154,7 @@ func (s *RTSPServer) Start() error {
 	}
 
 	lc := net.ListenConfig{Control: reuseAddrControl}
-	listener, err := lc.Listen(s.ctx, "tcp", fmt.Sprintf(":%d", s.port))
+	listener, err := lc.Listen(s.ctx, "tcp", net.JoinHostPort(s.Host, strconv.Itoa(s.port)))
 	if err != nil {
 		return fmt.Errorf("failed to listen on port %d: %w", s.port, err)
 	}
@@ -271,11 +290,14 @@ func (s *RTSPServer) handleConnection(conn net.Conn) {
 		return
 	}
 
+	// Every answer names the request it belongs to, the refusals included.
+	refusal := map[string]string{"CSeq": strconv.Itoa(request.CSeq)}
+
 	// Extract camera path from URL
 	cameraPath, streamResolution := extractCameraPath(request.URL)
 	if cameraPath == "" {
 		core.Logger.Error().Msg("Invalid RTSP URL")
-		sendRTSPResponse(conn, 400, "Bad Request", nil, "")
+		sendRTSPResponse(conn, 400, "Bad Request", refusal, "")
 		return
 	}
 
@@ -283,13 +305,13 @@ func (s *RTSPServer) handleConnection(conn net.Conn) {
 	camera, user, err := s.findCamera(cameraPath)
 	if err != nil {
 		core.Logger.Error().Msgf("Error finding camera for path %s: %v", cameraPath, err)
-		sendRTSPResponse(conn, 500, "Internal Server Error", nil, "")
+		sendRTSPResponse(conn, 500, "Internal Server Error", refusal, "")
 		return
 	}
 
 	if camera == nil {
 		core.Logger.Error().Msgf("Camera not found for path %s", cameraPath)
-		sendRTSPResponse(conn, 404, "Not Found", nil, "")
+		sendRTSPResponse(conn, 404, "Not Found", refusal, "")
 		return
 	}
 
@@ -299,7 +321,7 @@ func (s *RTSPServer) handleConnection(conn net.Conn) {
 	stream, err := s.getOrCreateStream(camera, streamResolution, user)
 	if err != nil {
 		core.Logger.Error().Err(err).Msgf("Failed to create stream for camera %s", camera.DeviceName)
-		sendRTSPResponse(conn, 500, "Internal Server Error", nil, "Failed to create stream")
+		sendRTSPResponse(conn, 500, "Internal Server Error", refusal, "Failed to create stream")
 		return
 	}
 
@@ -364,9 +386,8 @@ func (s *RTSPServer) getOrCreateStream(camera *storage.CameraInfo, streamResolut
 	// Check if stream already exists
 	streamId := fmt.Sprintf("%s-%s", camera.DeviceID, streamResolution)
 	if stream, exists := s.streams[streamId]; exists {
-		if stream.active || stream.connecting {
+		if stream.inUse() {
 			core.Logger.Trace().Msgf("Reusing existing stream for camera: %s", camera.DeviceName)
-			stream.lastActivity = time.Now()
 			return stream, nil
 		}
 	}
@@ -486,6 +507,13 @@ func (cs *CameraStream) isActive() bool {
 	return cs.active
 }
 
+// inUse reports whether the stream is running or on its way there.
+func (cs *CameraStream) inUse() bool {
+	cs.mutex.RLock()
+	defer cs.mutex.RUnlock()
+	return cs.active || cs.connecting
+}
+
 func (s *RTSPServer) cleanupInactiveStreams() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -512,10 +540,9 @@ func NewCameraStream(camera *storage.CameraInfo, resolution string, user *storag
 		streamId:      fmt.Sprintf("%s-%s", camera.DeviceID, resolution),
 	}
 
+	stream.talker = newTalker(camera.DeviceName, stream.openTalk)
 	stream.webrtcBridge = NewWebRTCBridge(camera, resolution, user, storageManager)
-	if server != nil {
-		stream.webrtcBridge.Talkback = server.Talkback
-	}
+	stream.webrtcBridge.rtpForwarder.OnBackchannelAudio = stream.onMicrophone
 
 	return stream
 }
@@ -537,10 +564,21 @@ func (cs *CameraStream) AddClient(client *RTSPClient) {
 	// Start stream if not active and not already connecting
 	if !cs.active && !cs.connecting {
 		cs.connecting = true
+		cs.startID++
+		// Stop cancels a cloud bridge for good and clears its OnError. A client
+		// reconnecting before the async removeStream lands (Scrypted does this
+		// in milliseconds) gets this same stream, so it needs a fresh bridge.
+		// Now rather than later: clients register with the bridge's forwarder.
+		if cs.bridgeStarted {
+			cs.replaceBridge()
+			cs.bridgeStarted = false
+		} else {
+			cs.attachBridgeErrorHandler() // cleared when a local stream ended
+		}
 		if cs.startStreamOverride != nil {
 			go cs.startStreamOverride()
 		} else {
-			go cs.startStream()
+			go cs.startStream(cs.startID)
 		}
 	}
 }
@@ -581,97 +619,132 @@ func (cs *CameraStream) Stop() {
 	cs.stopStream()
 }
 
-// tryLAN attempts a cloudless local session, reporting whether video started.
-func (cs *CameraStream) tryLAN() bool {
-	if cs.webrtcBridge == nil || cs.webrtcBridge.rtpForwarder == nil {
-		return false
+// startStream brings the camera up on the first path that works: the local
+// network, then the cloud. The two share nothing but the RTSP side. When
+// neither works the clients are disconnected, so that they retry, and a retry
+// starts with the local network again.
+func (cs *CameraStream) startStream(id int) {
+	lanErr := cs.startLAN(id)
+	if lanErr == nil {
+		return
 	}
-	bridge := NewLANBridge(cs.camera, cs.webrtcBridge.rtpForwarder)
+	core.Logger.Info().Err(lanErr).Msgf("No local stream for %s, trying the cloud", cs.camera.DeviceName)
+
+	cloudErr := cs.startCloud(id)
+	if cloudErr == nil {
+		return
+	}
+
+	cs.mutex.RLock()
+	current := cs.isCurrent(id)
+	cs.mutex.RUnlock()
+	if current {
+		cs.handleBridgeError(fmt.Errorf("no stream: local: %w; cloud: %w", lanErr, cloudErr))
+	}
+}
+
+// isCurrent reports whether start attempt id is still wanted. Callers must hold
+// cs.mutex.
+func (cs *CameraStream) isCurrent(id int) bool {
+	return cs.connecting && cs.startID == id
+}
+
+// started marks the stream as running. Callers must hold cs.mutex.
+func (cs *CameraStream) started() {
+	cs.connecting = false
+	cs.active = true
+	if len(cs.clients) == 0 {
+		// Everyone left while it was starting, and nobody will leave again to
+		// trigger the shutdown.
+		cs.scheduleShutdown()
+	}
+}
+
+// startLAN streams over the local network. It needs no account, no data centre
+// and no internet, and does not look at whether there is any. A nil result with
+// the attempt no longer current means there is nothing left to start.
+func (cs *CameraStream) startLAN(id int) error {
+	cs.mutex.RLock()
+	forwarder := cs.webrtcBridge.rtpForwarder
+	cs.mutex.RUnlock()
+
+	bridge := NewLANBridge(cs.camera, forwarder)
 	if !bridge.Possible() {
-		// Silence here reads as "no LAN support" when it means "no stored key".
-		core.Logger.Info().Msgf("No LAN credentials stored for %s, using the cloud", cs.camera.DeviceName)
-		return false
+		return errors.New("no local key and password stored for this camera")
 	}
-	if err := bridge.Start(); err != nil {
-		core.Logger.Info().Err(err).Msgf("LAN path unavailable for %s, using the cloud", cs.camera.DeviceName)
+	core.Logger.Info().Msgf("Starting local stream for camera: %s", cs.camera.DeviceName)
+	if err := cs.startAtBestClarity(bridge.Start); err != nil {
+		return err
+	}
+
+	cs.mutex.Lock()
+	defer cs.mutex.Unlock()
+	if !cs.isCurrent(id) {
 		bridge.Stop()
-		return false
+		return nil
 	}
 	core.Logger.Info().Msgf("Streaming %s over the local network", cs.camera.DeviceName)
 	cs.lanBridge = bridge
-	return true
+	cs.started()
+	bridge.Watch(func(err error) { cs.handleLANEnd(bridge, err) })
+	return nil
 }
 
-func (cs *CameraStream) startStream() {
-	cs.mutex.Lock()
-	if cs.active || !cs.connecting {
-		cs.mutex.Unlock()
-		return
+// startAtBestClarity asks for HD unless the client chose /sd. 1080p has been seen
+// to work on some models only, so a monitor that sends nothing at HD is asked
+// once more at the standard quality.
+func (cs *CameraStream) startAtBestClarity(start func(clarity uint32) error) error {
+	_, standardOnly := cs.server.standardOnly.Load(cs.camera.DeviceID)
+	if cs.resolution == "sd" || standardOnly {
+		return start(lan.ClarityStandard)
 	}
-	cs.mutex.Unlock()
 
-	for attempt := 1; attempt <= 2; attempt++ {
-		if attempt > 1 {
-			core.Logger.Info().Msgf("Retrying stream for camera %s (attempt %d/2)", cs.camera.DeviceName, attempt)
-			time.Sleep(3 * time.Second)
-		}
+	err := start(lan.ClarityHD)
+	if !errors.Is(err, lan.ErrNoMedia) {
+		return err
+	}
+	core.Logger.Info().Msgf("%s sent nothing at HD, asking for the standard quality", cs.camera.DeviceName)
+	if err := start(lan.ClarityStandard); err != nil {
+		return err
+	}
+	cs.server.standardOnly.Store(cs.camera.DeviceID, true)
+	return nil
+}
 
-		cs.mutex.Lock()
-		if cs.active || !cs.connecting {
-			cs.mutex.Unlock()
-			return
-		}
+// startCloud streams through Tuya. This is the only place a stream needs the
+// internet, and it is reached only after startLAN failed.
+func (cs *CameraStream) startCloud(id int) error {
+	if !cs.hasCloud() {
+		return errors.New("no cloud session configured")
+	}
 
-		core.Logger.Info().Msgf("Starting stream for camera: %s (attempt %d/2)", cs.camera.DeviceName, attempt)
+	cs.mutex.RLock()
+	current := cs.isCurrent(id)
+	cs.mutex.RUnlock()
+	if !current {
+		return nil
+	}
 
-		// Try the local network first. It needs no cloud session at all, so it
-		// keeps working when the account, the data centre or the internet is
-		// unavailable. Any failure falls through to the cloud path below.
-		if attempt == 1 && cs.tryLAN() {
-			cs.connecting = false
-			cs.active = true
-			cs.mutex.Unlock()
-			return
-		}
-
-		// A retry always needs a fresh PeerConnection, and so does a first
-		// attempt on a bridge that has already run: Stop() cancels its context
-		// and closes the PeerConnection, and teardown clears OnError. A client
-		// reconnecting before the async removeStream lands (Scrypted does this
-		// in milliseconds) reuses this stream, so without the replacement the
-		// attempt runs against a dead bridge with no error handler attached.
-		if attempt > 1 || cs.bridgeStarted {
-			cs.replaceBridge()
-		}
-
-		if err := cs.connectCloud(); err != nil {
-			core.Logger.Error().Err(err).Msgf("Cloud path unavailable for %s (attempt %d/2)", cs.camera.DeviceName, attempt)
-			noCloud := cs.server == nil || cs.server.MobileClient == nil
-			cs.mutex.Unlock()
-			if noCloud {
-				// Nothing here changes without a restart, so a retry only
-				// delays the client's failure.
-				break
-			}
-			continue
-		}
-
-		cs.bridgeStarted = true
-		err := cs.webrtcBridge.Start()
-		if err == nil {
-			cs.connecting = false
-			cs.active = true
-			cs.mutex.Unlock()
-			return
-		}
-
-		core.Logger.Error().Err(err).Msgf("Failed to start WebRTC bridge (attempt %d/2)", attempt)
-		cs.mutex.Unlock()
+	// Without the lock: an unreachable broker is retried for a good while.
+	mqttClient, err := cs.server.mqttManager.GetClient(cs.camera.DeviceID)
+	if err != nil {
+		return fmt.Errorf("mqtt: %w", err)
 	}
 
 	cs.mutex.Lock()
-	cs.stopStreamInternal()
-	cs.mutex.Unlock()
+	defer cs.mutex.Unlock()
+	if !cs.isCurrent(id) {
+		return nil
+	}
+	core.Logger.Info().Msgf("Starting cloud stream for camera: %s", cs.camera.DeviceName)
+	cs.webrtcBridge.SetMobileClient(cs.server.MobileClient)
+	cs.webrtcBridge.SetMQTTClient(mqttClient)
+	cs.bridgeStarted = true
+	if err := cs.webrtcBridge.Start(); err != nil {
+		return err
+	}
+	cs.started()
+	return nil
 }
 
 func (cs *CameraStream) stopStream() {
@@ -680,33 +753,9 @@ func (cs *CameraStream) stopStream() {
 	cs.stopStreamInternal()
 }
 
-// connectCloud gives the WebRTC bridge the session it needs, which is the
-// point at which this stream first requires the internet. Callers must hold
-// cs.mutex.
-func (cs *CameraStream) connectCloud() error {
-	if cs.server == nil || cs.webrtcBridge == nil {
-		return errors.New("no bridge to connect")
-	}
-	if cs.server.MobileClient == nil {
-		return errors.New("the add-on started without a cloud session")
-	}
-	if cs.server.mqttManager == nil {
-		return errors.New("no MQTT manager")
-	}
-
-	mqttClient, err := cs.server.mqttManager.GetClient(cs.camera.DeviceID)
-	if err != nil {
-		return fmt.Errorf("mqtt: %w", err)
-	}
-
-	cs.webrtcBridge.SetMobileClient(cs.server.MobileClient)
-	cs.webrtcBridge.SetMQTTClient(mqttClient)
-	return nil
-}
-
 // replaceBridge swaps in a fresh WebRTC bridge with the error handler
-// attached. It does not reach the cloud; connectCloud does that, once, on the
-// path that needs it. Callers must hold cs.mutex.
+// attached. It does not reach the cloud; startCloud does that. Callers must
+// hold cs.mutex.
 func (cs *CameraStream) replaceBridge() {
 	if cs.webrtcBridge != nil {
 		cs.webrtcBridge.OnError = nil
@@ -718,10 +767,7 @@ func (cs *CameraStream) replaceBridge() {
 		storageManager = cs.server.storageManager
 	}
 	cs.webrtcBridge = NewWebRTCBridge(cs.camera, cs.resolution, cs.user, storageManager)
-
-	if cs.server != nil {
-		cs.webrtcBridge.Talkback = cs.server.Talkback
-	}
+	cs.webrtcBridge.rtpForwarder.OnBackchannelAudio = cs.onMicrophone
 
 	cs.attachBridgeErrorHandler()
 }
@@ -736,7 +782,18 @@ func (cs *CameraStream) attachBridgeErrorHandler() {
 	}
 }
 
-// handleBridgeError tears down a failed WebRTC session and force-closes RTSP clients
+// handleLANEnd tears the stream down when its local session ended by itself.
+// The clients reconnect, and that start tries the local network first again.
+func (cs *CameraStream) handleLANEnd(bridge *LANBridge, err error) {
+	cs.mutex.RLock()
+	current := cs.lanBridge == bridge
+	cs.mutex.RUnlock()
+	if current {
+		cs.handleBridgeError(fmt.Errorf("local stream: %w", err))
+	}
+}
+
+// handleBridgeError tears down a failed session and force-closes RTSP clients
 // so they reconnect against a fresh stream (required for persistent clients like Scrypted).
 func (cs *CameraStream) handleBridgeError(err error) {
 	cs.mutex.Lock()
@@ -746,7 +803,7 @@ func (cs *CameraStream) handleBridgeError(err error) {
 	}
 	cs.handlingError = true
 
-	core.Logger.Error().Err(err).Msgf("WebRTC error for camera %s", cs.camera.DeviceName)
+	core.Logger.Error().Err(err).Msgf("Stream failed for camera %s", cs.camera.DeviceName)
 
 	clients := make([]*RTSPClient, 0, len(cs.clients))
 	for _, client := range cs.clients {
@@ -789,6 +846,9 @@ func (cs *CameraStream) stopStreamInternal() {
 		core.Logger.Info().Msgf("Stopping stream for camera: %s", cs.camera.DeviceName)
 	}
 
+	// While the session it runs on can still tell the monitor.
+	cs.talker.stop()
+
 	// Stop WebRTC bridge (sends SendDisconnect to clean device-side session)
 	if cs.webrtcBridge != nil {
 		cs.webrtcBridge.OnError = nil
@@ -797,10 +857,10 @@ func (cs *CameraStream) stopStreamInternal() {
 
 	if cs.lanBridge != nil {
 		cs.lanBridge.Stop()
-		cs.lanBridge = nil
+		cs.lanBridge, cs.talkFailedOn = nil, nil
 	}
 
-	// MQTT client is NOT closed — kept alive for next stream (matches app behavior)
+	// MQTT client is NOT closed - kept alive for next stream (matches app behavior)
 
 	// Remove from server map in a separate goroutine to avoid potential deadlock.
 	// Pass the stream pointer so a stale cleanup cannot delete a replacement.

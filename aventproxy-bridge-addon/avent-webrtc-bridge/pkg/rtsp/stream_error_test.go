@@ -229,27 +229,23 @@ func TestStartStreamReplacesAnAlreadyStartedBridge(t *testing.T) {
 	}
 }
 
-func TestTalkbackOffByDefaultOnTheBridge(t *testing.T) {
+func TestAStreamNeverAsksForTheSpeaker(t *testing.T) {
 	// The audio direction in the offer is what makes the camera set DPS 253 and
-	// stop a playing lullaby (issue #72), so a bridge must not ask for it unless
-	// the server was told to.
-	_, stream := newTestCameraStream(t)
-	if stream.webrtcBridge.Talkback {
-		t.Error("a bridge built from a default server must not request talkback")
-	}
-
-	server, _ := newTestCameraStream(t)
+	// stop a playing lullaby (issue #72). Watching must not do that, even with
+	// talkback on: only a talk opens the speaker, in a session of its own.
+	server, stream := newTestCameraStream(t)
 	server.Talkback = true
-	replacement := NewCameraStream(&storage.CameraInfo{DeviceID: "d", DeviceName: "n"}, "hd", nil, nil, server)
-	if !replacement.webrtcBridge.Talkback {
-		t.Error("a bridge built from a talkback server must request it")
+	if stream.webrtcBridge.Talkback {
+		t.Error("a stream's own bridge must stay one-way")
 	}
-
-	replacement.mutex.Lock()
-	replacement.replaceBridge()
-	replacement.mutex.Unlock()
-	if !replacement.webrtcBridge.Talkback {
-		t.Error("a replacement bridge must keep the server's talkback setting")
+	stream.mutex.Lock()
+	stream.replaceBridge()
+	stream.mutex.Unlock()
+	if stream.webrtcBridge.Talkback {
+		t.Error("a replacement bridge must stay one-way")
+	}
+	if stream.webrtcBridge.rtpForwarder.OnBackchannelAudio == nil {
+		t.Error("a replacement bridge must still hear the clients")
 	}
 }
 

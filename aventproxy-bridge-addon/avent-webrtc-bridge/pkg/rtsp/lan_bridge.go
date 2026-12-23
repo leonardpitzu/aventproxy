@@ -48,8 +48,8 @@ func audioRTPProfile(skill *tuya.Skill) (uint8, string) {
 
 // LANBridge streams a monitor over the local network instead of the cloud.
 //
-// It deliberately shares the caller's RTPForwarder: everything downstream —
-// RTSP clients, SPS/PPS caching for late joiners, TCP interleaving — is
+// It deliberately shares the caller's RTPForwarder: everything downstream -
+// RTSP clients, SPS/PPS caching for late joiners, TCP interleaving - is
 // transport-agnostic, so the LAN path only has to end at ForwardVideoPacket
 // and ForwardAudioPacket.
 type LANBridge struct {
@@ -87,8 +87,11 @@ func (lb *LANBridge) Possible() bool {
 	return lb.camera != nil && lb.camera.LocalKey != "" && lb.camera.Password != ""
 }
 
-// Start negotiates a local session and begins forwarding video.
-func (lb *LANBridge) Start() error {
+// Start negotiates a local session at the given picture quality and returns
+// once the monitor is sending. A monitor that agrees to stream and then stays
+// silent fails with lan.ErrNoMedia rather than holding clients on a black
+// picture.
+func (lb *LANBridge) Start(clarity uint32) error {
 	lb.mu.Lock()
 	if lb.connected {
 		lb.mu.Unlock()
@@ -115,8 +118,13 @@ func (lb *LANBridge) Start() error {
 		lb.onFrame,
 		lb.onAudio,
 	)
+	lb.client.Clarity = clarity
 
-	if err := lb.client.Start(lb.ctx); err != nil {
+	err := lb.client.Start(lb.ctx)
+	if err == nil {
+		err = lb.client.WaitMedia()
+	}
+	if err != nil {
 		// Start binds a UDP socket before it can fail, so the client owns an fd
 		// even on the error path and the cloud fallback would leak one per try.
 		lb.client.Close()
@@ -130,6 +138,32 @@ func (lb *LANBridge) Start() error {
 	lb.mu.Unlock()
 	core.Logger.Info().Msgf("LAN stream established for camera %s", lb.camera.DeviceName)
 	return nil
+}
+
+// Watch calls onEnd if the stream ends by itself: the monitor hung up or went
+// silent. A Stop is not reported.
+func (lb *LANBridge) Watch(onEnd func(error)) {
+	client := lb.client
+	go func() {
+		if err := client.WaitEnd(); err != nil {
+			onEnd(err)
+		}
+	}()
+}
+
+// StartTalk opens the monitor's speaker over the session the stream runs on.
+func (lb *LANBridge) StartTalk(ctx context.Context) (talkSession, error) {
+	lb.mu.Lock()
+	client := lb.client
+	lb.mu.Unlock()
+	if client == nil {
+		return nil, errors.New("the local session is over")
+	}
+	talk, err := client.StartTalk(ctx)
+	if err != nil {
+		return nil, err // not talk: a nil *lan.Talk would be a non-nil session
+	}
+	return talk, nil
 }
 
 // rtpMTU is the largest payload put in one packet. A datagram bigger than the
@@ -200,7 +234,7 @@ func (lb *LANBridge) onAudio(frame *lan.AudioFrame) {
 		})
 		return
 	}
-	payload := pcmLEtoBE(frame.Samples)
+	payload := pcmSwapBytes(frame.Samples)
 	if len(payload) == 0 {
 		return
 	}

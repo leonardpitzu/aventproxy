@@ -121,7 +121,7 @@ func Pack6699(key, iv []byte, seq, cmd uint32, payload []byte) ([]byte, error) {
 	}
 
 	// The length field covers the iv, the ciphertext and the tag, but not the
-	// suffix that follows it — ParseHeader adds that back.
+	// suffix that follows it - ParseHeader adds that back.
 	length := uint32(gcmIVLen + len(payload) + gcmTagLen)
 	head := make([]byte, header6699Len)
 	binary.BigEndian.PutUint32(head[0:4], Prefix6699)

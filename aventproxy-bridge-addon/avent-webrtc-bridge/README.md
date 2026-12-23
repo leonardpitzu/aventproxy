@@ -6,11 +6,19 @@ Originally forked from [tuya-ipc-terminal](https://github.com/seydx/tuya-ipc-ter
 
 ## What it does
 
-1. Authenticates with Tuya cloud using the Mobile SDK API (same as the Philips Baby Monitor+ app)
+For each stream, the local path first:
+
+1. Opens a session with the monitor over the LAN (TCP 6668), at the known address or the one its broadcast gives
+2. Exchanges the offer and answer on that session and receives the media over ICE and KCP
+3. Counts it as working once media arrives, asking for HD first and for standard if no HD comes
+
+If any of that fails, the cloud path, which shares nothing with it:
+
+1. Authenticates with the Tuya cloud using the Mobile SDK API (same as the Philips Baby Monitor+ app)
 2. Connects to the MQTT broker for WebRTC signaling
 3. Establishes a peer connection with the camera
-4. Receives H.264 RTP packets, rebases timestamps to wall clock, injects SPS/PPS before keyframes
-5. Serves the stream as RTSP on a configurable port
+
+Either way it rebases the RTP timestamps to wall clock, injects SPS/PPS before keyframes and serves the stream as RTSP on a configurable port.
 
 ## Usage
 
@@ -41,7 +49,7 @@ You don't normally run this manually. In the Home Assistant app the bridge runs 
 - **MQTT singleton** preventing broker kick loops from duplicate client IDs
 - **Dead client cleanup** removing stale RTSP connections
 - **Tuya Mobile SDK API** authentication (HMAC-SHA256 signed requests) instead of browser portal
-- **RTSP backchannel audio** support for two-way communication
+- **Push to talk** through the RTSP backchannel: the monitor's speaker is open only while a client sends audio, over the LAN session first
 
 ## Building
 

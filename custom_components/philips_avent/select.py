@@ -7,6 +7,7 @@ import logging
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -14,17 +15,17 @@ from .const import (
     DPS_LIGHT_TIMER,
     DPS_LIGHT_TIMER_SWITCH,
     DPS_LULLABY_CONTROL,
+    DPS_LULLABY_CURRENT,
     DPS_LULLABY_MODE,
+    DPS_LULLABY_PLAY,
     DPS_LULLABY_TIMER,
     DPS_LULLABY_TIMER_SWITCH,
-    LULLABY_ID_BY_NAME,
-    LULLABY_TRACK_MAP,
-    LULLABY_TRACKS,
     TIMER_OPTIONS,
     TIMER_SECONDS_TO_LABEL,
 )
 from .coordinator import PhilipsAventConfigEntry, PhilipsAventCoordinator
 from .entity import build_device_info
+from .lullaby import LULLABY_BIZCODE, LULLABY_TRACKS, reported_track_id, track_id_like, track_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ class AventLullabySelect(CoordinatorEntity, SelectEntity):
     _attr_has_entity_name = True
     _attr_name = "Lullaby Track"
     _attr_icon = "mdi:music-note"
-    _attr_options = LULLABY_TRACKS
+    _attr_options = list(LULLABY_TRACKS)
 
     def __init__(self, coordinator: PhilipsAventCoordinator, cam_id: str):
         super().__init__(coordinator)
@@ -77,30 +78,27 @@ class AventLullabySelect(CoordinatorEntity, SelectEntity):
         self._attr_device_info = build_device_info(coordinator, cam_id)
 
     @property
+    def _current_id(self) -> int | None:
+        return reported_track_id((self.coordinator.data or {}).get(DPS_LULLABY_CURRENT))
+
+    @property
     def current_option(self) -> str | None:
-        dps = self.coordinator.data
-        if not dps or "248" not in dps:
-            return None
-        try:
-            info = json.loads(dps["248"])
-            track_id = info.get("id")
-            if track_id in LULLABY_TRACK_MAP:
-                return LULLABY_TRACK_MAP[track_id][0]
-        except json.JSONDecodeError, TypeError:
-            pass
-        return None
+        return track_name(self._current_id)
 
     async def async_select_option(self, option: str) -> None:
-        track_id = LULLABY_ID_BY_NAME.get(option)
+        current_id = self._current_id
+        track_id = track_id_like(option, current_id)
         if track_id is None:
-            return
+            # Any id sent now would be a guess, and the monitor ignores a wrong one.
+            reason = (
+                "it has not reported a track yet" if current_id is None else f"its track id {current_id} is unknown"
+            )
+            raise HomeAssistantError(f"Cannot pick a lullaby track on this monitor: {reason}")
+        track = {"bizcode": LULLABY_BIZCODE, "id": track_id}
         # The monitor echoes the chosen track in DPS 248, not in the 202 we write.
         await self.coordinator.set_dps(
-            {
-                "202": json.dumps({"bizcode": "phi-no-bm", "id": track_id}),
-                DPS_LULLABY_CONTROL: "play",
-            },
-            optimistic={"248": json.dumps({"bizcode": "phi-no-bm", "id": track_id, "errcode": 0})},
+            {DPS_LULLABY_PLAY: json.dumps(track), DPS_LULLABY_CONTROL: "play"},
+            optimistic={DPS_LULLABY_CURRENT: json.dumps({**track, "errcode": 0})},
         )
 
 

@@ -13,9 +13,11 @@ import json
 from pathlib import Path
 from typing import ClassVar
 
+import pytest
 import yaml
 from philips_avent.payload import (
     bridge_app_action,
+    bridge_bind_address,
     bridge_runs_as_app,
     build_bridge_config,
     build_cameras_payload,
@@ -43,7 +45,7 @@ class TestBuildCamerasPayloadShape:
         }
 
     def test_product_id_empty_for_scd973(self):
-        """No regression for devices without a productId — empty string passes through."""
+        """No regression for devices without a productId: empty string passes through."""
         cameras = [{"deviceId": "def456", "deviceName": "Cam"}]
         assert build_cameras_payload(cameras)[0]["product_id"] == ""
 
@@ -137,6 +139,7 @@ class TestBuildBridgeConfig:
             "uid",
             "talkback",
             "bridge_port",
+            "bind",
             "cameras",
         }
 
@@ -287,3 +290,25 @@ class TestTalkbackOption:
 
     def test_key_is_part_of_the_go_contract(self):
         assert "talkback" in build_bridge_config(**self.BASE)
+
+
+class TestBind:
+    """The stream has no password, so other machines get it only on request."""
+
+    @pytest.mark.parametrize(
+        ("host", "network_access", "bind"),
+        [
+            ("127.0.0.1", False, "127.0.0.1"),
+            ("localhost", False, "127.0.0.1"),
+            (None, False, "127.0.0.1"),
+            ("::1", False, "::1"),
+            ("127.0.0.1", True, ""),
+            ("::1", True, ""),
+        ],
+    )
+    def test_address(self, host, network_access, bind):
+        assert bridge_bind_address(host, network_access=network_access) == bind
+
+    def test_is_handed_to_the_app(self):
+        assert build_bridge_config(**TestTalkbackOption.BASE)["bind"] == "127.0.0.1"
+        assert build_bridge_config(**TestTalkbackOption.BASE, bind="")["bind"] == ""

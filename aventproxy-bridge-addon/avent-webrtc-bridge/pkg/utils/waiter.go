@@ -34,16 +34,21 @@ func (w *Waiter) Wait() error {
 func (w *Waiter) Done(err error) {
 	w.mu.Lock()
 
-	// safe run Done only when have tasks
-	if w.state > 0 {
+	waiting := w.state > 0
+	if waiting {
 		w.state--
-		w.WaitGroup.Done()
 	}
 
 	// block waiter for any operations after last done
 	if w.state == 0 {
 		w.state = -1
 		w.err = err
+	}
+
+	// Last: it wakes the waiters, and they read err without the lock. Any earlier
+	// and a failure could be taken for a success.
+	if waiting {
+		w.WaitGroup.Done()
 	}
 
 	w.mu.Unlock()

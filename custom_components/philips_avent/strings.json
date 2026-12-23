@@ -61,12 +61,16 @@
         "data": {
           "bridge_host": "Bridge host",
           "bridge_port": "Bridge RTSP port",
-          "talkback": "Two-way audio (talkback)"
+          "network_access": "Let other devices open the stream",
+          "talkback": "Two-way audio (talkback)",
+          "snapshot_interval": "Snapshot interval (minutes)"
         },
         "data_description": {
           "bridge_host": "Where Home Assistant can reach the WebRTC bridge. Leave it as localhost when you use the add-on; set the container name or IP address if you run the bridge yourself, elsewhere.",
           "bridge_port": "Port the WebRTC bridge listens on (default: 38554)",
-          "talkback": "Leave this off unless a client of yours actually talks back through the stream. Asking the camera for two-way audio makes the monitor stop a playing lullaby and restart it from the beginning when you close the stream."
+          "network_access": "The stream has no password. Off, only Home Assistant's own machine can open it, which is all that dashboards and HomeKit need. Turn it on for a recorder or player on another machine; everyone on your network can then watch. No effect on a bridge you run yourself.",
+          "talkback": "Lets you talk through the monitor's speaker. The speaker opens when you start to talk and closes a few seconds after you stop. The monitor interrupts a playing lullaby for that and restarts it from the beginning; watching alone never does. For the talk button in Home Assistant, also turn on the Two-way audio preview under Settings > System > Labs.",
+          "snapshot_interval": "How long a snapshot is reused before a new one is taken. 0 takes a new one every time, which starts the monitor's stream whenever a dashboard or HomeKit asks for a picture and nobody is watching."
         }
       }
     }

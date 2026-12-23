@@ -53,7 +53,7 @@ Example:
 	cmd.Flags().String("camera-id", "", "Camera device ID")
 	cmd.Flags().String("camera-name", "", "Camera display name (used in RTSP path)")
 	cmd.Flags().Int("port", 8554, "RTSP server port")
-	cmd.Flags().Bool("talkback", false, "Ask the camera for two-way audio. Off by default: it makes the camera stop and restart a playing lullaby (issue #72)")
+	cmd.Flags().Bool("talkback", false, "Let clients talk: the monitor's speaker opens while one sends audio. Off by default, because that interrupts a playing lullaby (issue #72)")
 
 	cmd.MarkFlagRequired("signing-key")
 	cmd.MarkFlagRequired("sid")

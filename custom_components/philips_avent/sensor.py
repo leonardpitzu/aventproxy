@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from homeassistant.components.sensor import (
@@ -10,14 +11,27 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import UnitOfTemperature, UnitOfTime
+from homeassistant.const import Platform, UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
-from .const import DPS_SLEEP_SESSION, DPS_TEMPERATURE
+from .const import (
+    DPS_LIGHT_TIMER,
+    DPS_LIGHT_TIMER_LENGTH,
+    DPS_LIGHT_TIMER_SWITCH,
+    DPS_LULLABY_STATE,
+    DPS_LULLABY_TIMER,
+    DPS_LULLABY_TIMER_LENGTH,
+    DPS_LULLABY_TIMER_SWITCH,
+    DPS_NIGHT_LIGHT,
+    DPS_SLEEP_SESSION,
+    DPS_TEMPERATURE,
+)
 from .coordinator import PhilipsAventConfigEntry, PhilipsAventCoordinator
-from .entity import build_device_info
+from .entity import add_while_on, build_device_info
+from .run_timer import RunTimer
 from .senseiq import SLEEP_STAGES, SleepSession, occupied_reading, parse_sleep_session
 
 
@@ -27,19 +41,120 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinators = entry.runtime_data.coordinators
-    entities = []
+    async_add_entities(AventTemperatureSensor(coordinator, cam_id) for cam_id, coordinator in coordinators.items())
     for cam_id, coordinator in coordinators.items():
-        entities.append(AventTemperatureSensor(coordinator, cam_id))
-        if coordinator.has_senseiq:
-            entities.extend(
-                [
-                    AventBreathingRate(coordinator, cam_id),
-                    AventSleepStage(coordinator, cam_id),
-                    AventSleepTime(coordinator, cam_id),
-                    AventInBedSince(coordinator, cam_id),
-                ]
-            )
-    async_add_entities(entities)
+        _add_senseiq(coordinator, cam_id, entry, async_add_entities)
+        for description in RUN_TIMERS:
+            _add_run_timer(coordinator, cam_id, entry, async_add_entities, description)
+
+
+@dataclass(frozen=True)
+class RunTimerDescription:
+    """The data points behind one "ends" sensor."""
+
+    name: str
+    icon: str
+    switch_dps: str
+    # Where the length is reported, first choice first: a baseline holds only
+    # some of these keys.
+    length_dps: tuple[str, str]
+    # The data point that says the lullaby or light runs, and its value then.
+    state_dps: str
+    running_value: str | bool
+
+
+RUN_TIMERS = (
+    RunTimerDescription(
+        name="Lullaby Ends",
+        icon="mdi:timer-music-outline",
+        switch_dps=DPS_LULLABY_TIMER_SWITCH,
+        length_dps=(DPS_LULLABY_TIMER, DPS_LULLABY_TIMER_LENGTH),
+        state_dps=DPS_LULLABY_STATE,
+        running_value="playing",
+    ),
+    RunTimerDescription(
+        name="Night Light Ends",
+        icon="mdi:timer-outline",
+        switch_dps=DPS_LIGHT_TIMER_SWITCH,
+        length_dps=(DPS_LIGHT_TIMER, DPS_LIGHT_TIMER_LENGTH),
+        state_dps=DPS_NIGHT_LIGHT,
+        running_value=True,
+    ),
+)
+
+
+def _add_senseiq(
+    coordinator: PhilipsAventCoordinator,
+    cam_id: str,
+    entry: PhilipsAventConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    def _build() -> list[SensorEntity]:
+        return [
+            AventBreathingRate(coordinator, cam_id),
+            AventSleepStage(coordinator, cam_id),
+            AventSleepTime(coordinator, cam_id),
+            AventInBedSince(coordinator, cam_id),
+        ]
+
+    add_while_on(coordinator, entry, async_add_entities, Platform.SENSOR, _build, lambda: coordinator.senseiq_on)
+
+
+def _add_run_timer(
+    coordinator: PhilipsAventCoordinator,
+    cam_id: str,
+    entry: PhilipsAventConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    description: RunTimerDescription,
+) -> None:
+    """Follow a timer all the time, and show when it ends while it is switched on."""
+    timer = RunTimer()
+
+    @callback
+    def _follow() -> None:
+        dps = coordinator.data
+        running = None
+        if description.state_dps in dps and description.switch_dps in dps:
+            running = dps[description.switch_dps] is True and dps[description.state_dps] == description.running_value
+        length_s = next((dps[key] for key in description.length_dps if dps.get(key)), None)
+        timer.update(running, length_s, dt_util.utcnow())
+
+    # Registered ahead of the entity, so the entity reads a timer that is current.
+    entry.async_on_unload(coordinator.async_add_listener(_follow))
+    _follow()
+    add_while_on(
+        coordinator,
+        entry,
+        async_add_entities,
+        Platform.SENSOR,
+        lambda: [AventRunEnd(coordinator, cam_id, description, timer)],
+        lambda: coordinator.data.get(description.switch_dps) is True,
+    )
+
+
+class AventRunEnd(CoordinatorEntity, SensorEntity):
+    """When the running lullaby or night light timer ends."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    def __init__(
+        self,
+        coordinator: PhilipsAventCoordinator,
+        cam_id: str,
+        description: RunTimerDescription,
+        timer: RunTimer,
+    ):
+        super().__init__(coordinator)
+        self._timer = timer
+        self._attr_name = description.name
+        self._attr_icon = description.icon
+        self._attr_unique_id = f"{cam_id}_{description.name.lower().replace(' ', '_')}"
+        self._attr_device_info = build_device_info(coordinator, cam_id)
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self._timer.ends_at
 
 
 class AventTemperatureSensor(CoordinatorEntity, SensorEntity):

@@ -8,16 +8,24 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import PhilipsAventAPI, TuyaAPIError, is_auth_error
-from .const import DPS_ALARM_RECORD, DPS_BREATHING, DPS_LULLABY_CONTROL, DPS_LULLABY_STATE
+from .const import (
+    DPS_ALARM_RECORD,
+    DPS_BREATHING,
+    DPS_LULLABY_CONTROL,
+    DPS_LULLABY_STATE,
+    DPS_SENSEIQ_SWITCH,
+)
 from .events import LULLABY_SETTLE_SECONDS, cloud_poll_needed, lullaby_state_settled
 from .lan import TuyaLANClient
+from .lan_policy import LOCAL_START_TIMEOUT
 from .payload import dps_delta, truncated_dps
 from .senseiq import BREATHING_FRESH_SECONDS, BreathingReading, has_senseiq, parse_breathing
 
@@ -41,7 +49,14 @@ type PhilipsAventConfigEntry = ConfigEntry[PhilipsAventData]
 
 
 class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Polls camera DPS values, with optional LAN push for real-time updates."""
+    """State of one monitor, over the LAN whenever it can be reached there.
+
+    Two paths that do not mix. The LAN session reads the whole state when it
+    comes up and pushes every change after that; while it is up nothing here
+    calls the cloud, whether or not there is internet. The cloud is asked only
+    for a monitor the LAN cannot reach, and for the alarms of one whose LAN
+    protocol does not push them (see events.cloud_poll_needed).
+    """
 
     def __init__(
         self,
@@ -51,6 +66,9 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         camera_id: str,
         camera_name: str,
         local_key: str | None = None,
+        lan_ip: str | None = None,
+        lan_version: float | None = None,
+        product_id: str = "",
     ):
         super().__init__(
             hass,
@@ -62,8 +80,17 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.api = api
         self.camera_id = camera_id
         self.camera_name = camera_name
-        self.device_info: dict = {}
+        # The entry knows the product; the rest (schema, firmware) is only filled
+        # in when the cloud path is used, so nothing may depend on it.
+        self.device_info: dict = {"productId": product_id} if product_id else {}
+        # DPS values by key. Empty until either path has delivered; has_state
+        # turns true once one of them has reported the whole set, as opposed to
+        # the single keys a push carries.
+        self.data = {}
+        self.has_state = False
         self._local_key = local_key
+        self._lan_ip = lan_ip
+        self._lan_version = lan_version
         self._lan_client: TuyaLANClient | None = None
         self.last_lan_dps: dict[str, Any] = {}
         self.lan_update_sequence = 0
@@ -78,8 +105,23 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._breathing_unsub = None
 
     @property
-    def has_senseiq(self) -> bool:
-        return has_senseiq(self.device_info.get("schema"))
+    def senseiq_on(self) -> bool:
+        """Whether SenseIQ is switched on, which only a monitor that has it can be."""
+        schema = self.device_info.get("schema")
+        if schema and not has_senseiq(schema):
+            return False
+        return self.data.get(DPS_SENSEIQ_SWITCH) is True
+
+    async def start_local(self) -> bool:
+        """Start the LAN session and wait for its first attempt to end.
+
+        True once the monitor answered locally, which is when a start needs no
+        cloud at all.
+        """
+        await self.start_lan()
+        if self._lan_client is None:
+            return False
+        return await self._lan_client.wait_first_attempt(LOCAL_START_TIMEOUT)
 
     async def start_lan(self) -> None:
         if not self._local_key:
@@ -89,6 +131,8 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.camera_id,
             self._local_key,
             self._on_lan_dps_update,
+            ip=self._lan_ip,
+            version=self._lan_version,
         )
         await self._lan_client.start()
 
@@ -127,9 +171,9 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         it is state and not news: recording it as a push would let a retained
         alert value fire the motion or sound sensor on every reconnect.
         """
-        if self.data is None:
-            return
-        if not baseline:
+        if baseline:
+            self.has_state = True
+        else:
             self.last_lan_dps = dict(dps)
             self.lan_update_sequence += 1
             if DPS_BREATHING in dps:
@@ -142,8 +186,19 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         dps = self._hold_lullaby_state(dps)
-        merged = {**self.data, **dps}
-        self.async_set_updated_data(merged)
+        self._async_show({**self.data, **dps})
+
+    @callback
+    def _async_show(self, data: dict[str, Any]) -> None:
+        """Put new state on show without touching the poll schedule.
+
+        async_set_updated_data() restarts the poll timer. SenseIQ pushes every
+        few seconds, so on a session that does need the poll, for the alarms a
+        3.3 monitor never pushes, that poll would never come due.
+        """
+        self.data = data
+        self.last_update_success = True
+        self.async_update_listeners()
 
     @callback
     def _record_breathing(self, raw: Any) -> None:
@@ -181,7 +236,11 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         value = dps[DPS_LULLABY_STATE]
         rest = {k: v for k, v in dps.items() if k != DPS_LULLABY_STATE}
 
-        if value == (self.data or {}).get(DPS_LULLABY_STATE):
+        if DPS_LULLABY_STATE not in self.data:
+            # Nothing on show yet that could flicker.
+            return dps
+
+        if value == self.data.get(DPS_LULLABY_STATE):
             # Already the state on show; nothing to hold or cancel.
             self._cancel_pending_lullaby()
             return rest
@@ -215,23 +274,21 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         value = self._pending_lullaby
         self._pending_lullaby = None
         self._pending_lullaby_since = None
-        if self.data is None or value is None:
+        if value is None:
             return
         _LOGGER.debug("Lullaby state settled at %r for %s", value, self.camera_name)
-        self.async_set_updated_data({**self.data, DPS_LULLABY_STATE: value})
+        self._async_show({**self.data, DPS_LULLABY_STATE: value})
 
     @callback
     def _apply_optimistic(self, dps: dict, extra: dict | None = None) -> None:
-        """Show a command's effect before the monitor confirms it."""
-        if self.data is None:
-            return
+        """Show a delivered command's effect before the monitor confirms it."""
         optimistic = {str(k): v for k, v in dps.items()}
         lullaby_cmd = optimistic.get(DPS_LULLABY_CONTROL)
         if lullaby_cmd in LULLABY_STATE_MAP:
             optimistic[DPS_LULLABY_STATE] = LULLABY_STATE_MAP[lullaby_cmd]
         if extra:
             optimistic.update(extra)
-        self.async_set_updated_data({**self.data, **optimistic})
+        self._async_show({**self.data, **optimistic})
 
     async def set_dps(self, dps: dict, *, optimistic: dict | None = None) -> dict:
         """Send a DPS command, over the LAN when there is a session for it.
@@ -244,14 +301,27 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         `optimistic` carries values the monitor reports back under a different
         key than the one written, such as the lullaby track in DPS 248.
         """
-        if self._lan_client and self._lan_client.connected:
-            result = await self._lan_client.set_dps(dps)
-            if result:
-                _LOGGER.debug("DPS sent via LAN for %s: %s", self.camera_name, dps)
-                self._apply_optimistic(dps, optimistic)
-                return result
+        result = await self._set_dps_local(dps) or await self._set_dps_cloud(dps)
         self._apply_optimistic(dps, optimistic)
-        return await self.api.set_dps(self.camera_id, dps)
+        return result
+
+    async def _set_dps_local(self, dps: dict) -> dict | None:
+        """The local path: None when there is no session or the monitor did not take it."""
+        if self._lan_client is None or not self._lan_client.connected:
+            return None
+        result = await self._lan_client.set_dps(dps)
+        if result:
+            _LOGGER.debug("DPS sent via LAN for %s: %s", self.camera_name, dps)
+        return result
+
+    async def _set_dps_cloud(self, dps: dict) -> dict:
+        """The cloud path, for a command the LAN could not deliver."""
+        try:
+            result = await self.api.set_dps(self.camera_id, dps)
+        except (TuyaAPIError, aiohttp.ClientError, TimeoutError) as err:
+            raise HomeAssistantError(f"The monitor could not be reached over the LAN or the cloud: {err!r}") from err
+        _LOGGER.debug("DPS sent via the cloud for %s: %s", self.camera_name, dps)
+        return result or {}
 
     @property
     def alerts_need_the_cloud(self) -> bool:
@@ -266,28 +336,43 @@ class PhilipsAventCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         protocol version, which is what decides the poll - see
         events.cloud_poll_needed.
         """
-        return DPS_ALARM_RECORD in (self.data or {})
+        return DPS_ALARM_RECORD in self.data
 
     async def _async_update_data(self) -> dict:
         needs_cloud = cloud_poll_needed(self.lan_connected, self.alerts_need_the_cloud, self.lan_protocol_version)
         self.update_interval = POLL_FAST if needs_cloud else POLL_SLOW
 
-        # The first refresh runs before the LAN session has a baseline, and it
-        # is what fills device_info for the device registry.
-        if self.data is not None and not needs_cloud:
+        if self.has_state and not needs_cloud:
             return self.data
+        return await self._read_cloud()
 
+    async def _read_cloud(self) -> dict:
+        """The cloud path: the monitor's state as Tuya last saw it.
+
+        A LAN session wins over whatever happens here. One that came up while the
+        request was out has newer state than the answer, and one that is up keeps
+        its state on show when the cloud fails.
+        """
+        served_locally = self.lan_connected and self.has_state
         try:
             device = await self.api.get_device(self.camera_id)
-            self.device_info = device
-            api_dps = device.get("dps", {})
-            changed = dps_delta(self.data, api_dps)
-            if changed:
-                _LOGGER.debug("Cloud poll changed DPS for %s: %s", self.camera_name, changed)
-            if self.data:
-                return {**self.data, **api_dps}
-            return api_dps
-        except TuyaAPIError as err:
-            if is_auth_error(err):
+        except (TuyaAPIError, aiohttp.ClientError, TimeoutError) as err:
+            login_expired = isinstance(err, TuyaAPIError) and is_auth_error(err)
+            if self.lan_connected:
+                _LOGGER.debug("Cloud poll for %s failed, the LAN session carries on: %r", self.camera_name, err)
+                if login_expired and self.config_entry:
+                    self.config_entry.async_start_reauth_if_available(self.hass)
+                return self.data
+            if login_expired:
                 raise ConfigEntryAuthFailed(f"Authentication failed: {err}") from err
-            raise UpdateFailed(f"Error fetching data: {err}") from err
+            raise UpdateFailed(f"Not reachable over the LAN, and the cloud failed: {err!r}") from err
+
+        self.device_info = {**self.device_info, **device}
+        if not served_locally and self.lan_connected and self.has_state:
+            return self.data
+        api_dps = device.get("dps") or {}
+        changed = dps_delta(self.data, api_dps)
+        if changed:
+            _LOGGER.debug("Cloud poll changed DPS for %s: %s", self.camera_name, changed)
+        self.has_state = True
+        return {**self.data, **api_dps}

@@ -18,9 +18,6 @@ from philips_avent.const import (
     DPS_PRIVACY_MODE,
     DPS_SOUND_SWITCH,
     DPS_TEMPERATURE,
-    LULLABY_ID_BY_NAME,
-    LULLABY_TRACK_MAP,
-    LULLABY_TRACKS,
     TIMER_OPTIONS,
     TIMER_SECONDS_TO_LABEL,
 )
@@ -122,36 +119,6 @@ class TestLullabyButton:
             dps = {DPS_LULLABY_CONTROL: action}
             assert isinstance(dps[DPS_LULLABY_CONTROL], str)
             assert len(dps[DPS_LULLABY_CONTROL]) > 0
-
-
-class TestLullabySelect:
-    """Test lullaby track selection as used by AventLullabySelect."""
-
-    def test_track_count(self):
-        assert len(LULLABY_TRACK_MAP) == 15
-
-    def test_all_tracks_have_name_and_category(self):
-        for track_id, (name, category) in LULLABY_TRACK_MAP.items():
-            assert isinstance(track_id, int)
-            assert len(name) > 0
-            assert category in ("lullabies", "noise", "nature_sounds")
-
-    def test_track_list_matches_map(self):
-        assert len(LULLABY_TRACKS) == 15
-        assert set(LULLABY_TRACKS) == {name for name, _ in LULLABY_TRACK_MAP.values()}
-
-    def test_id_by_name_lookup(self):
-        assert LULLABY_ID_BY_NAME["Brahms' Lullaby"] == 3542155
-        assert LULLABY_ID_BY_NAME["White Noise"] == 3542163
-        assert LULLABY_ID_BY_NAME["Rain Shower"] == 3542168
-
-    def test_id_by_name_covers_all_tracks(self):
-        for track_id, (name, _) in LULLABY_TRACK_MAP.items():
-            assert LULLABY_ID_BY_NAME[name] == track_id
-
-    def test_track_names_unique(self):
-        names = [name for name, _ in LULLABY_TRACK_MAP.values()]
-        assert len(names) == len(set(names))
 
 
 class TestTimerOptions:

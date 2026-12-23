@@ -622,14 +622,14 @@ Dynamic (per user session):
 
 > **Note (2026-10-04, see [section 22](#22-the-parent-units-local-video-path-rtsp)).**
 > This conclusion holds, with one addition: port 6000 is not only where the
-> video key is negotiated, it is also an **authorization gate** — the camera
+> video key is negotiated, it is also an **authorization gate** - the camera
 > serves 554 at all only to a client that has completed the 6000 handshake. The
 > RTSP transport and the SDP parameter sets are plaintext; the coded slice data
 > is AES-encrypted (confirmed: IDR slice headers are ciphertext, and the
 > bridge's `pkg/lan/media.go` shows the camera's `IV ‖ AES-CBC` media format).
 > Section 22 has the full framing, checksum and handshake decode.
 >
-> *(An interim draft briefly claimed the video was plaintext — that was an
+> *(An interim draft briefly claimed the video was plaintext - that was an
 > extraction artifact, now corrected.)*
 
 **Approach:** The camera's RTSP server on port 554 is open (no auth) but streams AES-encrypted video. A custom proxy (`baby_rtsp_proxy.py`) successfully handled the RTSP handshake and received video frames - but they were encrypted with an AES key negotiated on port 6000 using the Tuya LAN protocol.
@@ -866,9 +866,9 @@ has to read both.
 
 **Detection is one mode at a time.** The monitor detects motion (video) *or*
 sound (audio), never both: DPS `134` and `139` select which, and only the one
-written last is acted on. The monitor does **not** keep the pair consistent —
+written last is acted on. The monitor does **not** keep the pair consistent -
 setting `139` leaves `134` reading `true` and pushes back only the key that was
-written — so the two DPS can describe a state the hardware cannot be in. A
+written - so the two DPS can describe a state the hardware cannot be in. A
 client has to clear the other key itself. A test that enables both measures only
 the mode set last: enabling sound after motion made motion alarms stop pushing
 and appear on the cloud poll instead, which looked exactly like a
@@ -891,7 +891,7 @@ exists.
 a frame off the same socket the pushes arrive on and returns whatever comes
 first, so an alarm pushed into that window is delivered to the keep-alive
 instead of to the receive loop. With an 8 s keep-alive against a 5 s socket
-timeout this lost about half of them — five of ten alarms in one run reached
+timeout this lost about half of them - five of ten alarms in one run reached
 Home Assistant only via the cloud poll, 16 to 29 s late, with the session never
 dropping. Publish whatever the keep-alive read.
 
@@ -914,7 +914,7 @@ cloud but the picture it points at does not.
 | 246 | Lullaby state | string | Yes - `"playing"` / `"stopping"` |
 | 101 | Unknown status | bool | Yes |
 | 209 | Volume | int | Initial state only |
-| 248 | Lullaby track info | JSON string | Initial state only |
+| 248 | Lullaby track info | JSON string | Initial state, and pushed when the track changes |
 
 #### Integration Architecture
 
@@ -1101,8 +1101,8 @@ All 37 keys came back, and the values matched what Home Assistant was showing
 from the cloud at that moment: `207` = 2570 against 25.7 °C, `158` = 70,
 `209` = 76, `203` = `loop1`, `134`/`139` false, `237` = 0. So `lan.py`'s comment
 that this device does not answer `DP_QUERY` holds only for the 3.3 session it
-was written against. The other half of that comment — that `updatedps()` crashes
-the firmware — was not tested and should stay untested.
+was written against. The other half of that comment - that `updatedps()` crashes
+the firmware - was not tested and should stay untested.
 
 **Implemented the same day.** `lan.py` now sends one `DP_QUERY` per LAN session,
 straight after the session comes up and before the receive loop, so it can never
@@ -1111,7 +1111,7 @@ is left alone and the cloud poll goes on providing the baseline.
 
 The command is a read and nothing else, which is worth stating precisely because
 the monitor sits in a child's room. In tinytuya's command table `DP_QUERY` is
-10, `CONTROL` — the write path — is 7, and `UPDATEDPS` is 18. `status()`
+10, `CONTROL` - the write path - is 7, and `UPDATEDPS` is 18. `status()`
 generates command 10 with no data points in the body, so asking cannot alter a
 setting. `updatedps()` remains unused and untested.
 
@@ -1185,7 +1185,7 @@ long form yields a declared length in the billions, and any sanity check on that
 number will drop the message; on an SCD973/26 that discarded roughly four fifths of
 the video, and it discarded a specific four fifths. Long-form messages carry the
 keyframes; the short form carries the FU-A fragments of NAL type 1, so what
-survives is IDR and nothing else — a stream that decodes into a handful of
+survives is IDR and nothing else - a stream that decodes into a handful of
 enormous access units, arrives late or not at all, and produces framing
 symptoms in every direction that have nothing to do with the framing.
 
@@ -1203,7 +1203,7 @@ Measured over a 12 s capture of a quiet room:
 - 388,480 bytes in 12 s, which is **16,187 Hz** read as 16-bit mono, and the
   description's rate index of 3 says 16 kHz independently.
 - 640 bytes per unit at ~51 units/s is 320 samples, i.e. **20 ms**.
-- The odd bytes take only two values, `0x00` and `0xFF` — the signature of
+- The odd bytes take only two values, `0x00` and `0xFF` - the signature of
   little-endian 16-bit PCM at low amplitude. Read as big-endian the same bytes
   give ±10,000 noise, so the byte order is settled.
 - Silence is `0x00`. In u-law silence is `0xFF` and `0x00` is full-scale
@@ -1221,7 +1221,7 @@ from the camera's `skill`.
 
 It announces `L16/16000`, so the local path forwards the monitor's samples
 untouched save for byte order, and the cloud path expands its G.711 into the
-same form. The first version did the opposite — announced G.711 and companded
+same form. The first version did the opposite - announced G.711 and companded
 the local path down to it, on the grounds that every client understands G.711.
 That was the wrong way round for this deployment:
 
@@ -1239,7 +1239,34 @@ the alternative: "PCMA and PCMU are VERY low-quality codecs. They support only
 256! different sounds. Use them only when you have no other options."
 
 The backchannel keeps its own description and stays on G.711, because that is
-what the camera accepts; the two directions are negotiated separately.
+what clients send and the cloud session accepts. The two directions are
+negotiated separately, and the local path gets the voice expanded to 16 kHz PCM.
+
+#### Talking over the local session
+
+The app talks over the session that already carries the picture, and opens
+nothing else for it. The upstream project decoded this and heard it on an SCD923
+and an SCD951; it has not been tried on an SCD973 yet.
+
+On the control conversation a message is the magic, a request id, a type (0
+request, 1 answer), a 16-bit command and sub-command, and the payload length.
+Everything is little-endian. Three commands matter here:
+
+| Command | Meaning |
+|---|---|
+| 2 | The monitor's audio format: codec, and indexes for rate, sample size and channels |
+| 8 | Open (0) or close (1) the speaker, after a channel word that is always 0 |
+| 10 | The protocol version, major in the high half and minor in the low |
+
+The answer to an open request depends on that version. Below 1.1, 1 means go. On
+1.1, 1 means wait for another answer and 3 means go. From 1.2 on, 1 and 4 both
+mean go.
+
+The voice then goes out on media channel 2, the conversation the monitor's own
+microphone comes in on. A frame is a 32-byte header (magic, request id, codec
+`0x81`, the three format indexes, a millisecond clock, the length) and 320 bytes
+of 16 kHz 16-bit PCM, one every 10 ms. Each message is encrypted like the rest
+of the session.
 
 #### What a browser needs that ffmpeg does not
 
@@ -1256,7 +1283,7 @@ reported a clean 19.6 fps and audio at the right level while nothing played.
 more fragments, and each was being stamped with the wall clock as it went.
 Measured on the wire, 400 video packets carried **357 distinct timestamps** for
 26 pictures, the fragments of one picture landing one or two ticks apart. A
-decoder reads that literally — 357 pictures, microseconds long, none complete.
+decoder reads that literally - 357 pictures, microseconds long, none complete.
 RFC 6184 asks the opposite: every packet of an access unit carries one
 timestamp and the last carries the marker bit. The clock is now held until the
 marker closes the unit, kept strictly increasing so a burst cannot put two
@@ -1282,14 +1309,14 @@ can't get track error="malformed response: $\x00\x04Z..."
 ```
 
 That is a video packet, not a response. The client loses the track it was
-setting up — audio, since video is negotiated first — and carries on with what
+setting up - audio, since video is negotiated first - and carries on with what
 it has. It hides well: a client that finishes both SETUPs before the camera
 connection comes up sees nothing wrong, which covers every cold probe and most
 ffmpeg runs, while a client attaching to a stream already in flight is flooded
 immediately. RFC 2326 puts the start of the stream at PLAY, and this is why.
 
-**A level the picture actually needs.** The monitor's SPS declares `4d 00 33` —
-Main profile, level **5.1** — for 1280x720 at 20 fps. That picture is 3600
+**A level the picture actually needs.** The monitor's SPS declares `4d 00 33` -
+Main profile, level **5.1** - for 1280x720 at 20 fps. That picture is 3600
 macroblocks, exactly level 3.1's ceiling, at a fifth of the macroblock rate 3.1
 permits; 5.1 is the ceiling for 4K. The declaration is simply wrong at source.
 
@@ -1307,8 +1334,8 @@ The proof came before the fix. Republishing the stream through ffmpeg with
 and only the declaration changes, made Safari play it immediately with sound.
 The bridge now computes the level the picture needs from the frame size and
 rate, by H.264 Annex A table A-1, and rewrites `level_idc` in the parameter
-sets as they pass. It is only ever lowered — a level below the true requirement
-is the one direction that could break a decoder trusting it — and nothing else
+sets as they pass. It is only ever lowered - a level below the true requirement
+is the one direction that could break a decoder trusting it - and nothing else
 in the stream is altered.
 
 #### What the consumers downstream will and will not carry
@@ -1321,8 +1348,8 @@ visible from the bridge:
   whatever the bridge sends. Audio reaches a browser only over WebRTC, where
   go2rtc converts `PCM/16000` to `PCMA/8000` itself.
 - **Its frontend renders both players and keeps WebRTC only when WebRTC reports
-  video.** Anything that stops a browser assembling a picture — the timestamps,
-  the lost audio track, the level — silently demotes the stream to HLS, and
+  video.** Anything that stops a browser assembling a picture - the timestamps,
+  the lost audio track, the level - silently demotes the stream to HLS, and
   with it the audio. A stream that plays with a few seconds of delay and no
   sound is the signature of that fallback, not of a fault in the stream.
 
@@ -1670,7 +1697,7 @@ authority to test.
 ### 22. The Parent Unit's Local Video Path (RTSP)
 
 The portable display (the parent unit, "PU") gets video from the camera with no
-cloud at all — it works with the camera's WAN cut and even on a camera that
+cloud at all - it works with the camera's WAN cut and even on a camera that
 booted with no internet, which is the offline case sections 20-21 could not
 crack through the app's path. This section is a capture of how the PU does it,
 taken at the UniFi AP both units associate with, decrypted at the Ethernet
@@ -1690,7 +1717,7 @@ The PU's RTSP `User-Agent` is `sky-light (ysp20200805)`, which points at an ODM
 camera SDK ("ysp"/"sky-light", AltoBeam chipset) rather than anything Philips
 wrote.
 
-**The RTSP control is standard and in the clear** (the media payload is not —
+**The RTSP control is standard and in the clear** (the media payload is not -
 see below). The negotiation:
 
 ```
@@ -1716,11 +1743,11 @@ then an RTP header `80 60 <seq> <ts> <ssrc>` (version 2, payload type 96), then
 the H.264 NAL framing (FU-A fragments, type 28). **The framing is in the clear,
 but the coded payload is not.** The RTP headers, the FU-A indicator/header, the
 PPS (`28ee3c80`, matching the SDP) and the SDP's parameter sets are all
-plaintext — but the slice *content* is AES-encrypted:
+plaintext - but the slice *content* is AES-encrypted:
 
 - Every decoded frame comes out grey (the decoder conceals all 8160 macroblocks).
 - An IDR's first FU-A fragment begins `3c 85` then bytes whose top bit is 0, so
-  `first_mb_in_slice ≠ 0` — impossible for a valid IDR, whose first slice must
+  `first_mb_in_slice ≠ 0` - impossible for a valid IDR, whose first slice must
   cover macroblock 0. The slice header is ciphertext.
 - The bridge's own Tuya-P2P media path confirms the mechanism: `pkg/lan/media.go`
   decrypts media as `IV(16) ‖ AES-CBC(key, …)` with PKCS7 padding. The camera
@@ -1729,7 +1756,7 @@ plaintext — but the slice *content* is AES-encrypted:
 So **section 11.1 was right after all: the video is AES-encrypted, and the
 port-6000 handshake is what establishes the key** (this corrects an earlier
 draft of this section that wrongly called the video plaintext). The SDP still
-gives the true SPS — **H.264 Main profile, level 5.1, 1920×1080** — and the
+gives the true SPS - **H.264 Main profile, level 5.1, 1920×1080** - and the
 audio is L16/16 kHz mono, so the stream is 1080p, higher than the bridge's
 current local WebRTC path (1280×720). But reaching a viewable picture needs the
 6000-derived key, not just the RTSP pull.
@@ -1766,7 +1793,7 @@ live against the camera, with the `localKey` in hand:
 - **body**: `15-byte header/nonce` followed by `N × 16` bytes. Every variable
   payload (`op03`, `op0e`, `op02`, `op17`, `op05`, `op22`) satisfies
   `(len − 15) mod 16 == 0`, and `op22` shows **repeated 16-byte ciphertext
-  blocks** — the signature of **AES-128-ECB**. Cheap on the camera's SoC, which
+  blocks** - the signature of **AES-128-ECB**. Cheap on the camera's SoC, which
   fits a cost-constrained design.
 
 **Choreography** (one handshake):
@@ -1784,7 +1811,7 @@ live against the camera, with the `localKey` in hand:
 
 Throughout, the camera injects `op2d` keepalives that the PU must echo, and an
 `op11` message carries a plaintext ASCII wall-clock (`h20261004193359`), the same
-time-sync the 8684 channel does — so the 15-byte field is a per-message plaintext
+time-sync the 8684 channel does - so the 15-byte field is a per-message plaintext
 payload in some messages (`op11`, the `op30`/`op31` challenges, the `op2d` token),
 not always an opaque nonce.
 
@@ -1792,7 +1819,7 @@ not always an opaque nonce.
 repeated ciphertext blocks expose repeated plaintext, and several hold across the
 transcript: `op05` is a constant 128-byte (8-block) message within a handshake;
 `op02` and `op05` share an identical plaintext block; and `op22` is filled with a
-16-byte value repeated three times that also appears as `op03`'s final block —
+16-byte value repeated three times that also appears as `op03`'s final block -
 a per-handshake secret (likely the derived session key/token) recurring across
 messages. Each such block is a known-plaintext anchor: once `pd` is in hand,
 `AES-ECB(key?, plaintext?) == ciphertext` validates the key and construction in
@@ -1801,14 +1828,14 @@ one check, so deriving `f` is faster than a blind search.
 **It is a real challenge-response, and the challenge rotates.** The camera's
 `op30`/`op31` were byte-identical across the two handshakes in the capture
 (minutes apart) but had **changed when re-probed about an hour later with no
-camera reboot** — so they are session/time-scoped, not device or per-boot
+camera reboot** - so they are session/time-scoped, not device or per-boot
 constants. The PU's `op03`/`op02` are a function of the live challenge (they were
 constant in the capture because the challenge was; they do **not** depend on the
 PU's per-connection `op01` nonce). AES-128-ECB under the Tuya `localKey` yields
 nothing on the blobs, so the key is not the `localKey`.
 
 **Why a stale replay fails (measured).** With the CRC understood, replaying the
-recorded PU frames — echoing the *live* challenge correctly — drives the
+recorded PU frames - echoing the *live* challenge correctly - drives the
 handshake to completion: the camera answers every step (`op03`/`op0e`/`op02`/
 `op17`/`op05` responses). But port 554 still returns `400`, because the recorded
 `op03`/`op02` were computed against the *old* challenge. The camera processes the
@@ -1816,7 +1843,7 @@ frames but does not authorize. So there is **no replay shortcut**: a client must
 read the live `op30`/`op31` and **compute** its responses from them plus the
 pairing secret.
 
-**Where the key comes from — the QR.** The camera and PU re-pair when a button
+**Where the key comes from - the QR.** The camera and PU re-pair when a button
 combination on the parent unit shows a **QR code** that the camera scans. The QR
 decodes to JSON:
 
@@ -1825,7 +1852,7 @@ decodes to JSON:
 ```
 
 `si` is the PU's SoftAP SSID (same `phi_*` scheme as the camera's SoftAP seen in
-the UDP 6100 probe); **`pd` is exactly 16 bytes — AES-128 key sized — and is the
+the UDP 6100 probe); **`pd` is exactly 16 bytes - AES-128 key sized - and is the
 pairing secret**, generated fresh per pairing (an un-activated QR's `pd` does not
 match an existing session). `pd` plausibly does double duty: the ASCII form as
 the Direct-mode WPA passphrase, the 16 raw bytes as the handshake key.
@@ -1835,7 +1862,7 @@ keyed by `pd`, and it yields the key that also decrypts the media. To get a
 picture from Home Assistant on any boot:
 
 1. Obtain `pd` for the active pairing (re-pair with a QR whose payload is
-   photographed, so `pd` is known), and capture one fresh handshake — giving a
+   photographed, so `pd` is known), and capture one fresh handshake - giving a
    matched (`pd`, live `op30`/`op31`, `op03`/`op02`, `op05`/`op22`) set.
 2. Derive the construction `op03/op02/op05 = f(pd, op30, op31)`. With ECB and a
    known key and transcript, this is a small search; the recurring session-secret
@@ -1846,7 +1873,7 @@ picture from Home Assistant on any boot:
    (User-Agent `sky-light (ysp20200805)`), then **decrypt each media NAL** with
    the session key (the `IV ‖ AES-CBC` scheme from `pkg/lan/media.go`).
 
-That is more than a plain RTSP pull — the slice payloads must be decrypted — but
+That is more than a plain RTSP pull - the slice payloads must be decrypted - but
 it needs no WebRTC, no cloud-MQTT signalling and no bridge re-packaging, and it
 **survives an offline boot**, which the app's P2P path does not. That offline
 capability, not simplicity, is the reason this path is worth finishing.

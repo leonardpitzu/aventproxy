@@ -4,8 +4,10 @@ from philips_avent.lan_policy import (
     DATA_TIMEOUT,
     HEARTBEAT_INTERVAL,
     LAN_ERR_CONNECT,
+    LAN_ERR_KEY,
     LAN_ERR_OFFLINE,
     LAN_ERR_PAYLOAD,
+    LAN_ERR_TIMEOUT,
     MAX_PAYLOAD_ERRORS,
     PROTOCOL_VERSION_DEFAULT,
     RECONNECT_DELAY,
@@ -16,6 +18,7 @@ from philips_avent.lan_policy import (
     reconnect_delay,
     should_reconnect,
     version_candidates,
+    write_delivered,
 )
 
 # tinytuya blocks in receive() for up to this long, so a heartbeat can be late
@@ -139,3 +142,19 @@ class TestProtocolVersion:
         # session-key negotiation.
         for announced in (3.1, 3.4, 3.5, None):
             assert PROTOCOL_VERSION_DEFAULT in version_candidates(announced)
+
+
+class TestSilentMonitor:
+    def test_a_request_nobody_answered_ends_the_session(self):
+        assert should_reconnect(LAN_ERR_TIMEOUT, 1)
+
+
+class TestWriteDelivered:
+    def test_an_empty_or_unreadable_answer_is_still_an_answer(self):
+        assert write_delivered(None)
+        assert write_delivered({"dps": {"138": True}})
+        assert write_delivered({"Err": LAN_ERR_PAYLOAD})
+
+    def test_a_write_that_never_arrived_is_not_delivered(self):
+        for code in (LAN_ERR_CONNECT, LAN_ERR_TIMEOUT, LAN_ERR_OFFLINE, LAN_ERR_KEY):
+            assert not write_delivered({"Err": code})

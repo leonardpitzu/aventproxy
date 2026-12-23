@@ -14,7 +14,6 @@ import (
 	"avent-webrtc-bridge/pkg/rtsp"
 	"avent-webrtc-bridge/pkg/storage"
 	"avent-webrtc-bridge/pkg/tuya"
-	"avent-webrtc-bridge/pkg/utils"
 )
 
 // BridgeConfig is the app's options: built by the HA integration in
@@ -23,18 +22,21 @@ import (
 // A field added here also needs an entry in the app's config.yaml schema, or
 // the Supervisor drops it.
 type BridgeConfig struct {
-	SigningKey  string   `json:"signing_key"`
-	SID         string   `json:"sid"`
-	Ecode       string   `json:"ecode"`
-	Partner     string   `json:"partner"`
-	AppKey      string   `json:"app_key"`
-	DeviceID    string   `json:"device_id"`
-	PackageName string   `json:"package_name"`
-	APIHost     string   `json:"api_host"`
-	UID         string   `json:"uid"`
-	Talkback    bool     `json:"talkback"`
-	BridgePort  int      `json:"bridge_port"`
-	Cameras     []Camera `json:"cameras"`
+	SigningKey  string `json:"signing_key"`
+	SID         string `json:"sid"`
+	Ecode       string `json:"ecode"`
+	Partner     string `json:"partner"`
+	AppKey      string `json:"app_key"`
+	DeviceID    string `json:"device_id"`
+	PackageName string `json:"package_name"`
+	APIHost     string `json:"api_host"`
+	UID         string `json:"uid"`
+	Talkback    bool   `json:"talkback"`
+	BridgePort  int    `json:"bridge_port"`
+	// Bind is the address the RTSP server listens on. Empty, as an older
+	// integration leaves it, means every interface.
+	Bind    string   `json:"bind"`
+	Cameras []Camera `json:"cameras"`
 }
 
 // Camera is one entry under "cameras" in the JSON.
@@ -52,46 +54,64 @@ type Camera struct {
 	LanIP string `json:"lan_ip"`
 }
 
-// lanUID prefers the account id the integration passed. Falling back to the
-// cloud profile keeps configs written by an older integration working.
-func lanUID(cfg BridgeConfig, userInfo *tuya.UserInfoResult) string {
-	if cfg.UID != "" {
-		return cfg.UID
-	}
-	if userInfo != nil {
-		return userInfo.ID
+// canStreamLocally reports whether the camera can be reached without the cloud.
+func (c Camera) canStreamLocally() bool {
+	return c.LocalKey != "" && c.Password != ""
+}
+
+// missingCloudSetting names the first setting the cloud path lacks, or "".
+func missingCloudSetting(cfg BridgeConfig) string {
+	for _, s := range []struct{ name, value string }{
+		{"signing_key", cfg.SigningKey},
+		{"sid", cfg.SID},
+		{"app_key", cfg.AppKey},
+		{"device_id", cfg.DeviceID},
+		{"ecode", cfg.Ecode},
+		{"partner", cfg.Partner},
+	} {
+		if s.value == "" {
+			return s.name
+		}
 	}
 	return ""
 }
 
-// verifyCloud reports whether the account is usable and who it belongs to.
-// Only the pair of calls proves it: the first that the host answers us, the
-// second that the session is still valid.
-func verifyCloud(client *tuya.MobileSDKClient) (*tuya.UserInfoResult, error) {
-	core.Logger.Info().Msg("Verifying API access...")
-	if _, err := client.Call("smartlife.p.time.get", "1.0", nil); err != nil {
-		return nil, fmt.Errorf("api unreachable: %w", err)
+// accountID names the account the cameras belong to: the monitor expects it in
+// a local offer, and the stored cameras are filed under it. It comes from the
+// configuration, so a start with and without internet is the same start. Only a
+// configuration written by an older integration lacks it, and then the cloud is
+// asked once.
+func accountID(cfg BridgeConfig, ask func() (*tuya.UserInfoResult, error)) (string, error) {
+	if cfg.UID != "" {
+		return cfg.UID, nil
 	}
-
-	userInfo, err := client.GetUserInfo()
+	if missing := missingCloudSetting(cfg); missing != "" {
+		return "", fmt.Errorf("no uid in the config, and no %s to ask the cloud for it", missing)
+	}
+	core.Logger.Info().Msg("No account id in the config, asking the cloud once")
+	userInfo, err := ask()
 	if err != nil {
-		return nil, fmt.Errorf("session unusable: %w", err)
+		return "", fmt.Errorf("no uid in the config, and the cloud did not give it: %w", err)
 	}
-
-	core.Logger.Info().Msgf("User: %s (%s)", userInfo.Nickname, utils.MaskEmail(userInfo.Email))
-	client.UID = userInfo.ID
-	return userInfo, nil
+	return userInfo.ID, nil
 }
 
-// addonIdentity names the stored session. Online that is the account's email;
-// with no cloud session there is none, so the account uid the integration
-// already passes stands in. It only has to be stable across restarts, because
-// the cameras are stored against it and are unreachable without the match.
-func addonIdentity(cfg BridgeConfig, userInfo *tuya.UserInfoResult) string {
-	if userInfo != nil && userInfo.Email != "" {
-		return userInfo.Email
+// forgetOtherAccounts drops what earlier runs stored under another name. Up to
+// 2.6.0 that was the account's email whenever the cloud answered, and a camera
+// left behind there would be found first, with its old key and address.
+func forgetOtherAccounts(sm *storage.StorageManager, uid string) error {
+	users, err := sm.ListUsers()
+	if err != nil {
+		return err
 	}
-	return lanUID(cfg, nil)
+	for _, user := range users {
+		if user.Region == storageRegion && user.Email != uid {
+			if err := sm.RemoveUser(user.Region, user.Email); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func loadConfig(path string) (BridgeConfig, error) {
@@ -115,7 +135,7 @@ type CameraWithPath struct {
 // assignPaths sanitizes each camera's name into an RTSP path and filters out
 // invalid entries. Behavior:
 //   - skip entries with empty camera_id (warn);
-//   - skip later entries that repeat a previously-seen camera_id (warn) — a single
+//   - skip later entries that repeat a previously-seen camera_id (warn): a single
 //     physical device must not be registered twice;
 //   - when two distinct cameras sanitize to the same path, the second one gets
 //     a suffix derived from up to 6 characters of its camera_id (warn).
@@ -155,30 +175,26 @@ func assignPaths(cams []Camera) []CameraWithPath {
 	return out
 }
 
+// validateConfig rejects what cannot serve anything. The cloud settings are only
+// required when no camera can be reached without them.
 func validateConfig(cfg BridgeConfig) error {
-	if cfg.SigningKey == "" {
-		return fmt.Errorf("signing_key is required")
-	}
-	if cfg.SID == "" {
-		return fmt.Errorf("sid is required")
-	}
-	if cfg.AppKey == "" {
-		return fmt.Errorf("app_key is required")
-	}
-	if cfg.DeviceID == "" {
-		return fmt.Errorf("device_id is required")
-	}
-	if cfg.Ecode == "" {
-		return fmt.Errorf("ecode is required")
-	}
-	if cfg.Partner == "" {
-		return fmt.Errorf("partner is required")
-	}
 	if len(cfg.Cameras) == 0 {
 		return fmt.Errorf("cameras list is empty: nothing to serve")
 	}
+	for _, cam := range cfg.Cameras {
+		if cam.canStreamLocally() {
+			return nil
+		}
+	}
+	if missing := missingCloudSetting(cfg); missing != "" {
+		return fmt.Errorf("%s is required: no camera has a local key and password", missing)
+	}
 	return nil
 }
+
+// storageRegion marks what this command stores, next to the regions that the
+// login commands use.
+const storageRegion = "addon"
 
 var storageManager *storage.StorageManager
 
@@ -241,34 +257,25 @@ func serve(cfgPath string, cfg BridgeConfig, sig <-chan os.Signal) error {
 	client.PartnerIdentity = cfg.Partner
 	client.PackageName = cfg.PackageName
 
-	core.Logger.Info().Msgf("Tuya API host: %s", apiHost)
-
-	// The cloud is the fallback, not the prerequisite. A monitor on the local
-	// network needs none of it, so an unreachable account leaves the add-on
-	// serving what it can instead of refusing to start.
-	userInfo, cloudErr := verifyCloud(client)
-	if cloudErr != nil {
-		core.Logger.Warn().Err(cloudErr).Msg("No cloud session; the cloud path is unavailable until the add-on restarts")
+	// Nothing here checks the cloud. It is the fallback, used by a stream whose
+	// monitor does not answer locally, and that is when its state matters: an
+	// outage during this start must not cost the fallback for the whole run.
+	uid, err := accountID(cfg, client.GetUserInfo)
+	if err != nil {
+		return err
 	}
-
-	identity := addonIdentity(cfg, userInfo)
-	if identity == "" {
-		return fmt.Errorf("no cloud session and no uid in the config: nothing names this account")
-	}
-	userKey := "addon_" + strings.ReplaceAll(strings.ReplaceAll(identity, "@", "_at_"), ".", "_")
+	client.UID = uid
+	userKey := storageRegion + "_" + strings.ReplaceAll(strings.ReplaceAll(uid, "@", "_at_"), ".", "_")
 
 	session := &tuya.SessionData{
-		LoginResult: &tuya.LoginResult{Uid: lanUID(cfg, userInfo)},
+		LoginResult: &tuya.LoginResult{Uid: uid},
 		ServerHost:  apiHost,
-		Region:      "addon",
+		Region:      storageRegion,
 	}
-	if userInfo != nil {
-		session.LoginResult.Email = userInfo.Email
-		session.LoginResult.Nickname = userInfo.Nickname
-		session.LoginResult.Domain = userInfo.Domain
-		session.UserEmail = userInfo.Email
+	if err := forgetOtherAccounts(storageManager, uid); err != nil {
+		core.Logger.Warn().Msgf("Could not clear cameras stored earlier: %v", err)
 	}
-	if err := storageManager.SaveUser("addon", identity, session); err != nil {
+	if err := storageManager.SaveUser(storageRegion, uid, session); err != nil {
 		core.Logger.Warn().Msgf("Could not save user session: %v", err)
 	}
 
@@ -289,38 +296,36 @@ func serve(cfgPath string, cfg BridgeConfig, sig <-chan os.Signal) error {
 			RTSPPath:   c.Path,
 			UserKey:    userKey,
 			LocalKey:   c.LocalKey,
-			Password:   c.Password, LanIP: c.LanIP, UID: lanUID(cfg, userInfo),
+			Password:   c.Password, LanIP: c.LanIP, UID: uid,
 		})
 		pathLog = append(pathLog, c.Path)
 
-		local := c.LocalKey != "" && c.Password != ""
+		local := c.canStreamLocally()
 		if local {
 			localCapable++
 		}
 		core.Logger.Info().Msgf("Camera registered: id=%s name=%s path=%s local=%t", c.ID, c.Name, c.Path, local)
 	}
 
-	if cloudErr != nil && localCapable == 0 {
-		return fmt.Errorf("no cloud session and no camera has a local key and password: nothing can be served")
-	}
 	if err := storageManager.UpdateCamerasForUser(userKey, infos); err != nil {
 		core.Logger.Warn().Msgf("Could not save cameras: %v", err)
 	}
 
 	server := rtsp.NewRTSPServer(port, storageManager)
-	if cloudErr == nil {
+	server.Host = cfg.Bind
+	paths := "local network first, cloud fallback"
+	if missing := missingCloudSetting(cfg); missing == "" {
 		server.MobileClient = client
+	} else {
+		core.Logger.Info().Msgf("No %s in the config: no cloud fallback", missing)
+		paths = "local network only"
 	}
 	server.Talkback = cfg.Talkback
 	if cfg.Talkback {
-		core.Logger.Info().Msg("Two-way audio enabled: streams will ask the camera for talkback")
+		core.Logger.Info().Msg("Two-way audio enabled: the monitor's speaker opens while a client sends its microphone")
 	}
 	if err := server.Start(); err != nil {
 		return fmt.Errorf("start RTSP server: %w", err)
-	}
-	paths := "local network first, cloud fallback"
-	if cloudErr != nil {
-		paths = "local network only"
 	}
 	core.Logger.Info().Msgf("Serving %d cameras on port %d, %d of them locally (%s): %s",
 		len(infos), port, localCapable, paths, strings.Join(pathLog, " "))

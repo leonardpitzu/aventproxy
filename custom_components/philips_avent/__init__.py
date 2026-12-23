@@ -22,12 +22,14 @@ from .const import (
     CONF_COUNTRY_CODE,
     CONF_DEVICE_ID,
     CONF_ECODE,
+    CONF_NETWORK_ACCESS,
     CONF_PARTNER,
     CONF_SID,
     CONF_TALKBACK,
     CONF_UID,
     DEFAULT_BRIDGE_HOST,
     DEFAULT_BRIDGE_PORT,
+    DEFAULT_NETWORK_ACCESS,
     DEFAULT_TALKBACK,
     TUYA_APP_KEY,
     TUYA_DEFAULT_COUNTRY_CODE,
@@ -35,7 +37,7 @@ from .const import (
     TUYA_SIGNING_KEY,
 )
 from .coordinator import PhilipsAventConfigEntry, PhilipsAventCoordinator, PhilipsAventData
-from .payload import bridge_runs_as_app, build_bridge_config
+from .payload import bridge_bind_address, bridge_runs_as_app, build_bridge_config
 from .region import DEFAULT_DATA_CENTER, api_host, api_url_for_host
 
 _LOGGER = logging.getLogger(__name__)
@@ -51,7 +53,8 @@ PLATFORMS = [
 ]
 
 # tinytuya's scan retries the broadcast several times before it resolves an
-# address, so the bridge cannot be told about it during setup.
+# address, so a monitor that setup did not wait for is looked at again this many
+# seconds later.
 LAN_ADDRESS_SETTLE = 60
 
 
@@ -83,6 +86,7 @@ def _persist_lan_secrets(hass: HomeAssistant, entry: ConfigEntry, cameras: list)
             ("local_key", "localKey"),
             ("password", "password"),
             ("lan_ip", "lanIp"),
+            ("lan_version", "lanVersion"),
         ):
             value = found.get(api_key) or ""
             if value and cam.get(stored_key) != value:
@@ -114,7 +118,8 @@ async def _configure_bridge(hass: HomeAssistant, entry: ConfigEntry, api: Philip
     A bridge on another host is configured by whoever runs it, so only the app
     next to Home Assistant is touched.
     """
-    if not bridge_runs_as_app(entry.options.get(CONF_BRIDGE_HOST, DEFAULT_BRIDGE_HOST)):
+    host = entry.options.get(CONF_BRIDGE_HOST, DEFAULT_BRIDGE_HOST)
+    if not bridge_runs_as_app(host):
         return
     options = build_bridge_config(
         signing_key=TUYA_SIGNING_KEY,
@@ -128,6 +133,7 @@ async def _configure_bridge(hass: HomeAssistant, entry: ConfigEntry, api: Philip
         uid=entry.data.get(CONF_UID, ""),
         talkback=entry.options.get(CONF_TALKBACK, DEFAULT_TALKBACK),
         bridge_port=entry.options.get(CONF_BRIDGE_PORT, DEFAULT_BRIDGE_PORT),
+        bind=bridge_bind_address(host, network_access=entry.options.get(CONF_NETWORK_ACCESS, DEFAULT_NETWORK_ACCESS)),
         cameras=cameras,
     )
     await async_configure_bridge_app(hass, options)
@@ -138,6 +144,10 @@ async def _setup_camera(
 ) -> tuple[str, PhilipsAventCoordinator]:
     """Bring one camera online and return it keyed by device id.
 
+    Locally when the entry holds its key, and through the cloud when it does not
+    answer there. A camera with a key is returned even if neither path worked:
+    its LAN client keeps looking, and the caller decides whether to go on.
+
     Cameras are set up concurrently, so everything here has to be per-camera:
     the only shared state it touches is the camera dict it was handed.
     """
@@ -145,22 +155,79 @@ async def _setup_camera(
     cam_name = cam.get("deviceName") or cam.get("name", cam_id)
     local_key = cam.get("localKey")
 
-    coordinator = PhilipsAventCoordinator(hass, entry, api, cam_id, cam_name, local_key=local_key)
-    await coordinator.async_config_entry_first_refresh()
+    coordinator = PhilipsAventCoordinator(
+        hass,
+        entry,
+        api,
+        cam_id,
+        cam_name,
+        local_key=local_key,
+        lan_ip=cam.get("lanIp"),
+        lan_version=cam.get("lanVersion"),
+        product_id=cam.get("productId") or "",
+    )
+    if local_key and not await coordinator.start_local():
+        _LOGGER.info("%s did not answer on the LAN, asking the cloud", cam_id)
+
+    try:
+        # Answered from the LAN session without a call when there is one.
+        await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryAuthFailed:
+        if not local_key:
+            raise
+        # The login only opens the cloud path. Raising would end the setup until
+        # someone signs in, with a monitor that may be back on the LAN by then.
+        entry.async_start_reauth_if_available(hass)
+    except ConfigEntryNotReady:
+        if not local_key:
+            raise
 
     if not local_key:
         local_key = coordinator.device_info.get("localKey")
         if local_key:
             coordinator.set_local_key(local_key)
+            await coordinator.start_lan()
 
     # The first poll already carries the local key, so keep it on the camera
     # dict for the bridge config rather than paying a second call.
     cam["localKey"] = local_key or ""
     if not cam.get("password"):
         cam["password"] = await _lan_password(api, cam_id)
-
-    await coordinator.start_lan()
+    _note_lan_address(cam, coordinator)
     return cam_id, coordinator
+
+
+def _note_lan_address(cam: dict, coordinator: PhilipsAventCoordinator) -> bool:
+    """Keep where the LAN session found the monitor; True when that is news.
+
+    The address and the protocol belong together: the next start connects with
+    both, and an address alone would open a 3.3 session that pushes no alarms.
+    """
+    ip, version = coordinator.lan_ip, coordinator.lan_protocol_version
+    if not ip or version is None or (cam.get("lanIp"), cam.get("lanVersion")) == (ip, version):
+        return False
+    cam["lanIp"], cam["lanVersion"] = ip, version
+    return True
+
+
+async def _setup_cameras(
+    hass: HomeAssistant, entry: ConfigEntry, api: PhilipsAventAPI, cameras: list[dict]
+) -> dict[str, PhilipsAventCoordinator]:
+    """Bring every camera up; one that is switched off does not hold back the rest.
+
+    Raises when there is nothing to show at all, after stopping the LAN clients
+    already running, so Home Assistant's next try starts clean.
+    """
+    results = await asyncio.gather(*(_setup_camera(hass, entry, api, cam) for cam in cameras), return_exceptions=True)
+    failures = [result for result in results if isinstance(result, BaseException)]
+    coordinators = dict(result for result in results if not isinstance(result, BaseException))
+    if not failures and any(coordinator.last_update_success for coordinator in coordinators.values()):
+        return coordinators
+
+    await asyncio.gather(*(coordinator.stop_lan() for coordinator in coordinators.values()))
+    if failures:
+        raise failures[0]
+    raise ConfigEntryNotReady("No monitor answered on the LAN or through the cloud")
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: PhilipsAventConfigEntry) -> bool:
@@ -200,6 +267,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PhilipsAventConfigEntry)
                 "localKey": cam.get("local_key", ""),
                 "password": cam.get("password", ""),
                 "lanIp": cam.get("lan_ip", ""),
+                "lanVersion": cam.get("lan_version"),
             }
             for cam in stored_cameras
         )
@@ -253,7 +321,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PhilipsAventConfigEntry)
     if not cameras:
         raise ConfigEntryError("No cameras found on this account; remove and add the integration again to re-discover")
 
-    coordinators = dict(await asyncio.gather(*(_setup_camera(hass, entry, api, cam) for cam in cameras)))
+    coordinators = await _setup_cameras(hass, entry, api, cameras)
 
     _persist_lan_secrets(hass, entry, cameras)
 
@@ -264,18 +332,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: PhilipsAventConfigEntry)
     async def _publish_lan_addresses(_now) -> None:
         """Hand the bridge the address the LAN listener resolved.
 
-        tinytuya's scan finishes well after setup, so a fresh entry only learns
-        the address on this second pass. Writing it back to the entry means
-        every later start has it before the first stream is asked for.
+        A monitor that was not on the LAN during setup, or whose key the cloud
+        had to supply first, is only found by now. Writing the address back to
+        the entry means every later start has it from the beginning.
         """
-        changed = False
-        for cam in cameras:
-            coordinator = coordinators.get(cam.get("deviceId"))
-            found = coordinator.lan_ip if coordinator else ""
-            if found and cam.get("lanIp") != found:
-                cam["lanIp"] = found
-                changed = True
-        if changed:
+        changed = [
+            _note_lan_address(cam, coordinator)
+            for cam in cameras
+            if (coordinator := coordinators.get(cam.get("deviceId") or cam.get("devId")))
+        ]
+        if any(changed):
             _persist_lan_secrets(hass, entry, cameras)
             await _configure_bridge(hass, entry, api, cameras)
 

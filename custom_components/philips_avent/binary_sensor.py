@@ -10,6 +10,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
@@ -21,9 +22,10 @@ from .const import (
     DPS_DECIBEL_EVENT,
     DPS_LULLABY_STATE,
     DPS_MOTION_SWITCH,
+    DPS_SOUND_SWITCH,
 )
 from .coordinator import PhilipsAventConfigEntry, PhilipsAventCoordinator
-from .entity import build_device_info
+from .entity import add_while_on, build_device_info
 from .events import is_new_event, motion_event_timestamp, sound_event_timestamp
 from .senseiq import BreathingReading, occupied_reading
 
@@ -38,18 +40,32 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinators = entry.runtime_data.coordinators
-    entities = []
+    async_add_entities(AventLullabyPlaying(coordinator, cam_id) for cam_id, coordinator in coordinators.items())
     for cam_id, coordinator in coordinators.items():
-        entities.extend(
-            [
-                AventLullabyPlaying(coordinator, cam_id),
-                AventMotionDetected(coordinator, cam_id),
-                AventSoundDetected(coordinator, cam_id),
-            ]
-        )
-        if coordinator.has_senseiq:
-            entities.extend([AventInBed(coordinator, cam_id), AventMoving(coordinator, cam_id)])
-    async_add_entities(entities)
+        _add_switchable(coordinator, cam_id, entry, async_add_entities)
+
+
+def _add_switchable(
+    coordinator: PhilipsAventCoordinator,
+    cam_id: str,
+    entry: PhilipsAventConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """The detectors and SenseIQ, each shown while its switch is on.
+
+    A monitor that does not report a detector's switch cannot turn it off, so
+    that detector counts as on.
+    """
+    groups = (
+        (lambda: [AventMotionDetected(coordinator, cam_id)], lambda: coordinator.data.get(DPS_MOTION_SWITCH, True)),
+        (lambda: [AventSoundDetected(coordinator, cam_id)], lambda: coordinator.data.get(DPS_SOUND_SWITCH, True)),
+        (
+            lambda: [AventInBed(coordinator, cam_id), AventMoving(coordinator, cam_id)],
+            lambda: coordinator.senseiq_on,
+        ),
+    )
+    for build, is_on in groups:
+        add_while_on(coordinator, entry, async_add_entities, Platform.BINARY_SENSOR, build, is_on)
 
 
 class AventLullabyPlaying(CoordinatorEntity, BinarySensorEntity):
@@ -111,10 +127,6 @@ class AventAlertBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def is_on(self) -> bool:
         return self._is_on
 
-    def _alert_enabled(self) -> bool:
-        """Whether the monitor is set to raise this alert at all."""
-        return True
-
     @callback
     def _handle_coordinator_update(self) -> None:
         if self._alert_reported():
@@ -124,13 +136,18 @@ class AventAlertBinarySensor(CoordinatorEntity, BinarySensorEntity):
 
     @callback
     def _alert_reported(self) -> bool:
-        if not self._alert_enabled():
-            return False
-
         sequence = self.coordinator.lan_update_sequence
         if sequence != self._last_lan_update_sequence:
             self._last_lan_update_sequence = sequence
-            if self.coordinator.last_lan_dps.get(self._event_dps) == self._event_value:
+            pushed = self.coordinator.last_lan_dps
+            if pushed.get(self._event_dps) == self._event_value:
+                return True
+            # A record that was just pushed is news whatever its stamp says. The
+            # monitor sets its clock over the internet, so one without internet
+            # can be years off and would never pass the age check below.
+            stamp = self._alarm_timestamp(pushed.get(DPS_ALARM_RECORD))
+            if stamp is not None and stamp != self._last_alarm_timestamp:
+                self._last_alarm_timestamp = stamp
                 return True
 
         timestamp = self._alarm_timestamp((self.coordinator.data or {}).get(DPS_ALARM_RECORD))
@@ -173,10 +190,6 @@ class AventMotionDetected(AventAlertBinarySensor):
 
     def __init__(self, coordinator: PhilipsAventCoordinator, cam_id: str):
         super().__init__(coordinator, cam_id, "motion_detected")
-
-    def _alert_enabled(self) -> bool:
-        # Absent means the monitor does not expose the toggle, so assume on.
-        return (self.coordinator.data or {}).get(DPS_MOTION_SWITCH, True)
 
 
 class AventSoundDetected(AventAlertBinarySensor):

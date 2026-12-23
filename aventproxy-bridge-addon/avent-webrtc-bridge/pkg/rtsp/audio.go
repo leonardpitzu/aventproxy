@@ -18,9 +18,9 @@ const (
 	audioBytesPerSample = 2
 )
 
-// pcmLEtoBE swaps the monitor's little-endian samples into the network order
-// RTP L16 is defined in.
-func pcmLEtoBE(samples []byte) []byte {
+// pcmSwapBytes turns the monitor's little-endian samples into the network order
+// RTP L16 is defined in, and the other way round.
+func pcmSwapBytes(samples []byte) []byte {
 	out := make([]byte, len(samples)&^1)
 	for i := 0; i+1 < len(out); i += 2 {
 		out[i] = samples[i+1]

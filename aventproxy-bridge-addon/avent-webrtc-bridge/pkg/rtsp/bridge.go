@@ -54,6 +54,7 @@ type WebRTCBridge struct {
 
 	// State
 	connected         bool
+	stopped           bool
 	ownsClient        bool
 	answerReceived    bool
 	pendingCandidates []pion.ICECandidateInit
@@ -65,15 +66,16 @@ type WebRTCBridge struct {
 	cancel context.CancelFunc
 
 	// RTP forwarding
-	videoTrack  *pion.TrackRemote
-	audioTrack  *pion.TrackRemote
-	backchannel *pion.TrackLocalStaticRTP
+	videoTrack *pion.TrackRemote
+	audioTrack *pion.TrackRemote
+	// backchannel is set by pion's track callback while a talk may be writing.
+	backchannel atomic.Pointer[pion.TrackLocalStaticRTP]
 
 	// Talkback offers the camera two-way audio. Off by default: an offer with
 	// a sendrecv audio direction makes the camera set DPS 253 (app_talking),
 	// take the speaker and stop whatever lullaby is playing, then restart it
 	// with a fresh timer when the stream closes (issue #72). Watching must not
-	// disturb the room, so the caller opts in.
+	// disturb the room, so only a talk's own session sets it (talk_cloud.go).
 	Talkback bool
 
 	// Callbacks
@@ -81,6 +83,10 @@ type WebRTCBridge struct {
 	OnAudioPacket func(packet *rtp.Packet)
 	OnError       func(error)
 }
+
+// connectTimeout bounds how long a cloud session may take to come up once the
+// offer is sent.
+const connectTimeout = 30 * time.Second
 
 func NewWebRTCBridge(camera *storage.CameraInfo, streamResolution string, user *storage.UserSession, storageManager *storage.StorageManager) *WebRTCBridge {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -96,8 +102,6 @@ func NewWebRTCBridge(camera *storage.CameraInfo, streamResolution string, user *
 		ctx:            ctx,
 		cancel:         cancel,
 	}
-
-	wb.rtpForwarder.OnBackchannelAudio = wb.ForwardBackchannelAudioPacket
 
 	return wb
 }
@@ -148,7 +152,7 @@ func (wb *WebRTCBridge) Start() error {
 		}
 
 		if wb.mqttClient == nil {
-			// No pre-set MQTT client — create one (fallback for non-managed mode)
+			// No pre-set MQTT client - create one (fallback for non-managed mode)
 			userInfo, err := wb.mobileClient.GetUserInfo()
 			if err != nil {
 				return fmt.Errorf("failed to get user info: %w", err)
@@ -259,6 +263,12 @@ func (wb *WebRTCBridge) Start() error {
 		return fmt.Errorf("failed to create offer: %w", err)
 	}
 
+	// A monitor that never answers says nothing at all, and the caller holds
+	// the stream's lock while it waits.
+	timeout := time.AfterFunc(connectTimeout, func() {
+		wb.waiter.Done(fmt.Errorf("no connection within %v", connectTimeout))
+	})
+	defer timeout.Stop()
 	if err = wb.waiter.Wait(); err != nil {
 		return fmt.Errorf("failed to establish connection: %w", err)
 	}
@@ -273,10 +283,13 @@ func (wb *WebRTCBridge) Stop() {
 	wb.mutex.Lock()
 	defer wb.mutex.Unlock()
 
-	if !wb.connected {
+	// A Start that failed leaves a peer connection and an MQTT registration
+	// behind, so only a bridge that never got that far has nothing to stop.
+	if wb.stopped || wb.peerConnection == nil {
 		return
 	}
 
+	wb.stopped = true
 	wb.connected = false
 
 	core.Logger.Info().Msgf("Stopping WebRTC bridge for camera: %s", wb.camera.DeviceName)
@@ -310,12 +323,6 @@ func (wb *WebRTCBridge) Stop() {
 	}
 
 	core.Logger.Info().Msgf("WebRTC bridge stopped for camera: %s", wb.camera.DeviceName)
-}
-
-func (wb *WebRTCBridge) ForwardBackchannelAudioPacket(packet *rtp.Packet) {
-	if wb.backchannel != nil {
-		_ = wb.backchannel.WriteRTP(packet)
-	}
 }
 
 func (wb *WebRTCBridge) setupPeerConnection(webRTCConfig *tuya.WebRTCConfig) error {
@@ -403,20 +410,7 @@ func (wb *WebRTCBridge) setupPeerConnection(webRTCConfig *tuya.WebRTCConfig) err
 	}
 
 	// Setup connection state handler
-	wb.peerConnection.OnConnectionStateChange(func(state pion.PeerConnectionState) {
-		if state == pion.PeerConnectionStateFailed || state == pion.PeerConnectionStateClosed {
-			wb.handleError(errors.New("WebRTC connection failed/closed"))
-		}
-
-		if state == pion.PeerConnectionStateConnected {
-			core.Logger.Info().Msgf("WebRTC connection established")
-
-			if !wb.isHEVC && wb.resolution == "hd" {
-				_ = wb.cameraClient.SendResolution(0)
-				wb.waiter.Done(nil)
-			}
-		}
-	})
+	wb.peerConnection.OnConnectionStateChange(wb.onConnectionState)
 
 	// Setup track handler for incoming media if not HEVC
 	wb.peerConnection.OnTrack(func(track *pion.TrackRemote, receiver *pion.RTPReceiver) {
@@ -440,7 +434,7 @@ func (wb *WebRTCBridge) setupPeerConnection(webRTCConfig *tuya.WebRTCConfig) err
 							"audio-backchannel", "pion",
 						)
 						tr.Sender().ReplaceTrack(localTrack)
-						wb.backchannel = localTrack
+						wb.backchannel.Store(localTrack)
 						core.Logger.Trace().Msgf("Setup backchannel track")
 						break
 					}
@@ -454,6 +448,22 @@ func (wb *WebRTCBridge) setupPeerConnection(webRTCConfig *tuya.WebRTCConfig) err
 	})
 
 	return nil
+}
+
+func (wb *WebRTCBridge) onConnectionState(state pion.PeerConnectionState) {
+	switch state {
+	case pion.PeerConnectionStateFailed, pion.PeerConnectionStateClosed:
+		wb.handleError(errors.New("WebRTC connection failed/closed"))
+	case pion.PeerConnectionStateConnected:
+		core.Logger.Info().Msgf("WebRTC connection established")
+		if wb.isHEVC {
+			return // ready once the data channel agreed on the codec
+		}
+		if wb.resolution == "hd" {
+			_ = wb.cameraClient.SendResolution(0)
+		}
+		wb.waiter.Done(nil)
+	}
 }
 
 func (wb *WebRTCBridge) setupMQTTCameraClient(webRTCConfig *tuya.WebRTCConfig) {

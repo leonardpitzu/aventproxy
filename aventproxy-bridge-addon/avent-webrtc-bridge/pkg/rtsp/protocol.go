@@ -20,6 +20,10 @@ import (
 	"github.com/pion/rtp"
 )
 
+// maxRequestBody is far above anything a client sends to a server that only
+// plays; it bounds what one request can make the bridge read.
+const maxRequestBody = 64 << 10
+
 type RTSPRequest struct {
 	Method  string
 	URL     string
@@ -69,6 +73,9 @@ func sendRTSPResponse(conn net.Conn, statusCode int, status string, headers map[
 
 	core.Logger.Trace().Msgf("Sending RTSP response: %d %s", statusCode, status)
 
+	if err := conn.SetWriteDeadline(time.Now().Add(tcpWriteTimeout)); err != nil {
+		return err
+	}
 	_, err := conn.Write([]byte(responseStr))
 	return err
 }
@@ -116,7 +123,7 @@ func (s *RTSPServer) handleRTSPProtocol(client *RTSPClient) {
 		// Check for interleaved RTP (backchannel)
 		firstByte, err := client.reader.Peek(1)
 		if err != nil {
-			if client.stream.active && !errors.Is(err, syscall.ECONNRESET) {
+			if client.stream.isActive() && !errors.Is(err, syscall.ECONNRESET) {
 				core.Logger.Error().Err(err).Msg("Error peeking connection")
 			}
 			break
@@ -134,7 +141,7 @@ func (s *RTSPServer) handleRTSPProtocol(client *RTSPClient) {
 		// Handle regular RTSP request
 		request, err := s.parseRTSPRequestFromReader(client.reader)
 		if err != nil {
-			if client.stream.active && !errors.Is(err, syscall.ECONNRESET) {
+			if client.stream.isActive() && !errors.Is(err, syscall.ECONNRESET) {
 				core.Logger.Error().Err(err).Msg("Error parsing RTSP request")
 			}
 			break
@@ -171,14 +178,13 @@ func (s *RTSPServer) handleInterleavedRTP(client *RTSPClient) error {
 		// Parse und forward backchannel packet
 		packet := &rtp.Packet{}
 		if err := packet.Unmarshal(data); err != nil {
-			return fmt.Errorf("failed to parse backchannel RTP packet: %w", err)
+			// The framing is intact, so one bad packet costs nothing else.
+			core.Logger.Debug().Err(err).Msg("Skipping an unreadable backchannel packet")
+			return nil
 		}
 
-		// Forward to WebRTC bridge
-		if client.stream != nil && client.stream.webrtcBridge != nil &&
-			client.stream.webrtcBridge.rtpForwarder != nil &&
-			client.stream.webrtcBridge.rtpForwarder.OnBackchannelAudio != nil {
-			client.stream.webrtcBridge.rtpForwarder.OnBackchannelAudio(packet)
+		if client.stream != nil {
+			client.stream.onMicrophone(packet)
 		}
 	}
 
@@ -205,6 +211,7 @@ func (s *RTSPServer) parseRTSPRequestFromReader(reader *bufio.Reader) (*RTSPRequ
 	}
 
 	// Read headers
+	bodyLen := 0
 	for {
 		line, _, err := reader.ReadLine()
 		if err != nil {
@@ -227,11 +234,23 @@ func (s *RTSPServer) parseRTSPRequestFromReader(reader *bufio.Reader) (*RTSPRequ
 		request.Headers[key] = value
 
 		// Extract CSeq
-		if strings.ToLower(key) == "cseq" {
+		switch strings.ToLower(key) {
+		case "cseq":
 			if cseq, err := strconv.Atoi(value); err == nil {
 				request.CSeq = cseq
 			}
+		case "content-length":
+			bodyLen, err = strconv.Atoi(value)
+			if err != nil || bodyLen < 0 || bodyLen > maxRequestBody {
+				return nil, fmt.Errorf("unusable Content-Length %q", value)
+			}
 		}
+	}
+
+	// Nothing here needs a body, but left unread it would be taken for the next
+	// request.
+	if _, err := io.CopyN(io.Discard, reader, int64(bodyLen)); err != nil {
+		return nil, fmt.Errorf("failed to read request body: %w", err)
 	}
 
 	if event := core.Logger.Debug(); event.Enabled() {
@@ -255,6 +274,8 @@ func (s *RTSPServer) handleRTSPMethod(client *RTSPClient, request *RTSPRequest) 
 		s.handleSetup(client, request)
 	case "PLAY":
 		s.handlePlay(client, request)
+	case "GET_PARAMETER":
+		s.handleGetParameter(client, request)
 	case "TEARDOWN":
 		s.handleTeardown(client, request)
 		close = true
@@ -268,7 +289,7 @@ func (s *RTSPServer) handleRTSPMethod(client *RTSPClient, request *RTSPRequest) 
 func (s *RTSPServer) handleOptions(client *RTSPClient, request *RTSPRequest) {
 	headers := map[string]string{
 		"CSeq":   strconv.Itoa(request.CSeq),
-		"Public": "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN",
+		"Public": "OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN",
 	}
 
 	sendRTSPResponse(client.conn, 200, "OK", headers, "")
@@ -288,9 +309,12 @@ func (s *RTSPServer) handleDescribe(client *RTSPClient, request *RTSPRequest) {
 }
 
 func (s *RTSPServer) handleSetup(client *RTSPClient, request *RTSPRequest) {
+	// Every answer names the request it belongs to, the refusals included.
+	refusal := map[string]string{"CSeq": strconv.Itoa(request.CSeq)}
+
 	transport := request.Headers["Transport"]
 	if transport == "" {
-		sendRTSPResponse(client.conn, 400, "Bad Request", nil, "Transport header missing")
+		sendRTSPResponse(client.conn, 400, "Bad Request", refusal, "Transport header missing")
 		return
 	}
 
@@ -381,7 +405,7 @@ func (s *RTSPServer) handleSetup(client *RTSPClient, request *RTSPRequest) {
 		}
 
 		if clientRTPPort == 0 {
-			sendRTSPResponse(client.conn, 400, "Bad Request", nil, "Invalid client ports")
+			sendRTSPResponse(client.conn, 400, "Bad Request", refusal, "Invalid client ports")
 			return
 		}
 
@@ -401,7 +425,7 @@ func (s *RTSPServer) handleSetup(client *RTSPClient, request *RTSPRequest) {
 					client.session, clientRTPPort)
 				if err != nil {
 					core.Logger.Error().Err(err).Msg("Failed to setup UDP backchannel")
-					sendRTSPResponse(client.conn, 500, "Internal Server Error", nil,
+					sendRTSPResponse(client.conn, 500, "Internal Server Error", refusal,
 						"Failed to setup backchannel")
 					return
 				}
@@ -431,14 +455,14 @@ func (s *RTSPServer) handleSetup(client *RTSPClient, request *RTSPRequest) {
 				clientHost(client.conn), client.videoRTPPort, client.audioRTPPort)
 			if err != nil {
 				core.Logger.Error().Err(err).Msg("Error adding UDP RTP client")
-				sendRTSPResponse(client.conn, 500, "Internal Server Error", nil,
+				sendRTSPResponse(client.conn, 500, "Internal Server Error", refusal,
 					"Failed to setup RTP forwarding")
 				return
 			}
 		}
 
 	} else {
-		sendRTSPResponse(client.conn, 461, "Unsupported Transport", nil,
+		sendRTSPResponse(client.conn, 461, "Unsupported Transport", refusal,
 			"Only RTP/AVP and RTP/AVP/TCP supported")
 		return
 	}
@@ -461,7 +485,8 @@ func (s *RTSPServer) handlePlay(client *RTSPClient, request *RTSPRequest) {
 	// Validate session
 	sessionHeader := request.Headers["Session"]
 	if sessionHeader == "" || !strings.Contains(sessionHeader, client.session) {
-		sendRTSPResponse(client.conn, 454, "Session Not Found", nil, "")
+		sendRTSPResponse(client.conn, 454, "Session Not Found",
+			map[string]string{"CSeq": strconv.Itoa(request.CSeq)}, "")
 		return
 	}
 
@@ -486,6 +511,16 @@ func (s *RTSPServer) handlePlay(client *RTSPClient, request *RTSPRequest) {
 	}
 
 	core.Logger.Debug().Msgf("Starting RTSP stream for client %s", client.session)
+}
+
+// handleGetParameter answers the request clients use to keep a session open.
+func (s *RTSPServer) handleGetParameter(client *RTSPClient, request *RTSPRequest) {
+	headers := map[string]string{
+		"CSeq":    strconv.Itoa(request.CSeq),
+		"Session": client.session,
+	}
+
+	sendRTSPResponse(client.conn, 200, "OK", headers, "")
 }
 
 func (s *RTSPServer) handleTeardown(client *RTSPClient, request *RTSPRequest) {
@@ -560,7 +595,8 @@ func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) str
 
 	// Audio arrives as 16 kHz PCM on the local path and as G.711 from the
 	// cloud, and the cloud one is converted, so the description is L16 either
-	// way. The backchannel is not: it goes to the camera, which takes G.711.
+	// way. The backchannel is G.711, which every client can send; talker.packet
+	// turns it into what the monitor plays.
 	audioSdp += fmt.Sprintf("m=audio 0 RTP/AVP %d\r\n", audioPayloadType)
 	audioSdp += fmt.Sprintf("a=rtpmap:%d %s\r\n", audioPayloadType, audioRtpmap)
 

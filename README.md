@@ -17,21 +17,28 @@ Video and control run **over the local network**, with the Tuya cloud used only 
 
 | Feature | Entity | Description |
 |---|---|---|
-| Live video | `camera` | H.264 over RTSP from the bridge add-on: 1280x720 on the local path, 1080p on the cloud fallback |
+| Live video | `camera` | H.264 over RTSP from the bridge add-on: the local path asks for HD and settles for the monitor's standard 1280x720 if no HD picture comes; 1080p on the cloud fallback |
+| Talk | `camera` | Speak through the monitor from Home Assistant, off by default. See [Two-way audio](#two-way-audio) |
 | Temperature | `sensor` | Room temperature from the built-in sensor |
 | Night light | `switch` + `number` | On/off plus brightness 1-100 % |
 | Lullabies | `button` + `select` + `number` | Play/stop/next/prev, track, timer, volume |
+| Lullaby ends, night light ends | `sensor` | When the running timer switches it off. Only while that timer is switched on. Unknown if it was already running when Home Assistant started, because the monitor reports the length of a timer and not what is left of it |
 | Motion alert | `switch` | Enable motion detection on the device. Mutually exclusive with the sound alert |
 | Sound alert | `switch` | Enable sound detection on the device. Mutually exclusive with the motion alert |
-| Motion detected | `binary_sensor` | Turns on for ~30 s when the monitor reports motion |
-| Sound detected | `binary_sensor` | Turns on for ~30 s when the monitor reports sound |
+| Motion detected | `binary_sensor` | Turns on for ~30 s when the monitor reports motion. Only while the motion alert is on |
+| Sound detected | `binary_sensor` | Turns on for ~30 s when the monitor reports sound. Only while the sound alert is on |
 | Privacy mode | `switch` | Camera lens on/off |
 | SenseIQ | `sensor` + `binary_sensor` | Breathing rate, sleep stage, sleep time, in bed since, in bed, moving. SCD923 and SCD973 only, and only while SenseIQ is switched on in the app |
 
+Entities of a feature that is switched off on the monitor are not shown: it
+reports nothing, so they would stay unknown for good. They appear when the
+feature is switched on, wherever that was done, and go away when it is switched
+off. Home Assistant remembers their ids and your changes to them, so automations
+that use them work again when they return.
+
 SenseIQ is computed on the monitor and arrives over the LAN session only, so
-those entities go unavailable while it is down. They are created for a monitor
-whose device schema declares the SenseIQ data points; the SCD951 and SCD953 do
-not, and never get them. Breathing rate is measured only while the baby lies
+those entities go unavailable while it is down. The SCD951 and SCD953 do not have
+it, and never get them. Breathing rate is measured only while the baby lies
 still, so the last measured value is held through movement and cleared once
 the crib is empty. Sleep time counts light and deep sleep, not the session
 length the monitor reports, which keeps running while the baby is awake or out
@@ -41,20 +48,23 @@ Multiple monitors on one account are supported: the bridge serves each camera fr
 
 ### Local streaming
 
-The bridge tries the local network first and falls back to the cloud whenever any
-step fails, so a camera it cannot reach locally still works exactly as before.
+There are two separate paths, and the local one always goes first, whether or not
+there is internet. The cloud is used only for a stream the local path could not
+deliver, for whatever reason: no route to the monitor, a refused session, or a
+session that brings no picture within ten seconds. Every new stream starts with
+the local path again, and a stream that breaks disconnects its viewers, whose
+retry does the same, so nothing stays on the cloud longer than one stream.
 
 The cloud is the fallback, not the prerequisite: the add-on starts and serves
-without it. An unreachable account is logged and the add-on runs local-only,
-refusing to start only when there is no cloud session *and* no camera has a
-local key and password. Tuya's MQTT broker is contacted when the cloud path is
+without it, and does not contact the account at start. It refuses to start only
+when the cloud session is incomplete *and* no camera has a local key and password. Tuya's MQTT broker is contacted when the cloud path is
 actually taken, never before, so an outage there cannot stop a monitor sitting
 on the same switch. What still needs the internet is listed under
 [Protocol](#protocol).
 
 | Stage | Transport |
 |---|---|
-| Address | Taken from Home Assistant, which already resolves it; UDP 6667 discovery is the fallback |
+| Address | Taken from Home Assistant, which already resolves it; if nothing answers there, UDP 6667 discovery finds the new one |
 | Session | TCP 6668, protocol 3.5, authenticated with the device `localKey` |
 | Signalling | protocol-302 offer/answer on the same session |
 | Connectivity | ICE host candidates, checked directly rather than through a full ICE agent |
@@ -120,10 +130,10 @@ live monitor, not inferred from the protocol.
 
 | Feature | Cloud | Local | What closing the gap needs |
 |---|---|---|---|
-| Live video | yes | **yes**, verified | — |
-| Live audio, monitor to viewer | yes, G.711 8 kHz | **yes**, verified, L16 16 kHz | — the local path is the better of the two |
-| Talkback, viewer to monitor | yes | **no** | Which control message carries outbound audio. The six startup control messages are replayed verbatim and only partly decoded; needs a capture of the app talking to a monitor over the LAN |
-| Serving with no internet | no, by definition | **yes** | — |
+| Live video | yes | **yes**, verified | - |
+| Live audio, monitor to viewer | yes, G.711 8 kHz | **yes**, verified, L16 16 kHz | - the local path is the better of the two |
+| Talkback, viewer to monitor | yes, G.711 8 kHz | yes, L16 16 kHz | A listen on the SCD973. The upstream project heard it on an SCD923 and an SCD951 |
+| Serving with no internet | no, by definition | **yes** | - |
 
 **Sensors**
 
@@ -134,7 +144,7 @@ live monitor, not inferred from the protocol.
 | Sound detected | yes, via the poll | **yes**, verified | Same key, `cmd: ipc_bang`, pushed within a second. `250` and `141` stayed empty throughout on this monitor |
 | SenseIQ | no | **yes**, verified | DPS `3` and `4` push only over the LAN. The cloud copy of `3` is an empty string |
 
-**Controls** — every write goes out on the LAN, and reaches for the cloud only
+**Controls** - every write goes out on the LAN, and reaches for the cloud only
 when there is no LAN session to carry it
 
 | Feature | Cloud | Local | Notes |
@@ -145,8 +155,8 @@ when there is no LAN session to carry it
 | Privacy mode | yes | **yes** | `237` |
 
 **Reading state** used to be the gap that held several rows above at "on
-change". `lan.py` never asked the monitor what its state was — the comment there
-said the device does not answer `DP_QUERY` — so the local path saw only what the
+change". `lan.py` never asked the monitor what its state was - the comment there
+said the device does not answer `DP_QUERY` - so the local path saw only what the
 monitor volunteered, and the baseline came from the cloud poll.
 
 That comment was written against a 3.3 session, where it was true, and it is
@@ -154,12 +164,12 @@ false on 3.5. Asked over a 3.5 session, an SCD973/26 answered `DP_QUERY` with al
 37 keys, and the values matched what Home Assistant was showing from the cloud
 at that moment: temperature `2570` against 25.7 °C, brightness `70`, lullaby
 volume `76`, mode `loop1`, both alert switches and privacy off. The three alert
-keys — `212`, `250`, `141` — were absent, as the earlier capture also found.
+keys - `212`, `250`, `141` - were absent, as the earlier capture also found.
 
 The integration now asks. One `DP_QUERY` goes out per LAN session, immediately
 after it comes up, and its answer becomes the baseline; a firmware that refuses
 is left alone and the cloud poll carries on as before. It is a read and only a
-read — the query carries no data points, so asking cannot change a setting on
+read - the query carries no data points, so asking cannot change a setting on
 the monitor.
 
 A baseline is deliberately not treated as an event. The answer can carry a
@@ -175,7 +185,7 @@ is up there is no poll and no mirrored write: commands go out locally, and the
 answer comes back on the same session.
 
 Alerts were the last thing holding the poll open, and they turned out to be
-local too. On a session from 3.4 up, the alarm record in DPS `212` is pushed —
+local too. On a session from 3.4 up, the alarm record in DPS `212` is pushed -
 three motion alarms measured 0.2 to 2.4 s after the event, against 16 to 29 s
 when the same monitor's alerts were arriving on the poll. Below 3.4 the record
 never arrives, so those sessions keep polling.
@@ -186,20 +196,27 @@ the pushes arrive on and takes whatever comes first, so an alarm landing in that
 window came back in place of the keep-alive's ack and was dropped along with it.
 The keep-alive now publishes whatever it read.
 
-What still crosses the internet: the one-time setup fetch, the first refresh
-after a restart, and whatever the monitor does on its own account — an alarm
+A restart needs no cloud either. The LAN session is given a moment to come up
+first, and its baseline is the first state shown; the cloud is asked only for a
+monitor that did not answer there. A command the monitor did not take locally is
+sent through the cloud, and one that neither path delivered is reported as an
+error instead of being shown as done.
+
+What still crosses the internet: the one-time setup fetch, everything for a
+monitor the LAN cannot reach, the alert poll for sessions below 3.4, and
+whatever the monitor does on its own account - an alarm
 record names a snapshot the camera uploads to Tuya storage, so the alert is
 local but the picture behind it is not.
 
 #### The parent unit says all of this is possible
 
-> **Update (2026-10-05).** The capture has now been done and fully decrypted —
-> see [The parent-unit path (offline RTSP)](#the-parent-unit-path-offline-rtsp--researched-blocked-on-firmware)
+> **Update (2026-10-05).** The capture has now been done and fully decrypted -
+> see [The parent-unit path (offline RTSP)](#the-parent-unit-path-offline-rtsp-researched-blocked-on-firmware)
 > below and [PROTOCOL.md section 22](PROTOCOL.md#22-the-parent-units-local-video-path-rtsp).
 > The short version: the parent unit does **not** use the phone's Tuya P2P/WebRTC
 > protocol. The camera serves **standard RTSP** (`rtsp://<cam>/av2_0`, 1080p H.264 +
 > L16 audio) over TCP 554 and the parent unit pulls it. Control (RTSP + SDP) is
-> plaintext, but the **media is AES-encrypted** — the H.264 slice payloads are
+> plaintext, but the **media is AES-encrypted** - the H.264 slice payloads are
 > ciphertext, gated by a bespoke handshake on TCP 6000. (So
 > [section 11.1](PROTOCOL.md#111-direct-rtsp-authentication-weeks-of-effort)'s
 > "video is encrypted" was right.) The units re-pair via a QR code, but contrary
@@ -208,7 +225,7 @@ local but the picture behind it is not.
 > key (proven exhaustively), and neither is the Tuya `localKey`. The media key is
 > a **static constant inside the camera/parent-unit firmware**, so this path is
 > fully mapped but blocked without a firmware dump. Its value is that it works
-> **offline**. The speculation below is kept for context but is superseded — in
+> **offline**. The speculation below is kept for context but is superseded - in
 > particular its "paired for life / written at manufacture" and
 > "readable with the `localKey`" guesses are now disproven.
 
@@ -218,15 +235,16 @@ sound alerts, lullaby and night light control, privacy mode, temperature and a
 signal reading. No account, no internet.
 
 That settles the question the table above cannot. Every "no" in it is a channel
-not yet found, not a capability the camera lacks — the parent unit is proof the
+not yet found, not a capability the camera lacks - the parent unit is proof the
 camera serves alerts and sensors to a local peer. Whatever else the cloud API
 offers beyond what that display does is somebody else's fight.
 
-It explains the local stream too. It arrives at 1280x720 where the cloud offers
-1080p, and 720p is what the display's own screen shows: the local path is being
-handed the stream built for the parent unit. That is not a limitation to lift,
-it is what the channel is for. The same goes for the data points nobody had
-identified — `233` and `234` at 2200 and 1600 are the **Temperature alert**
+It explains the local stream too. At the standard quality it arrives at 1280x720
+where the cloud offers 1080p, and 720p is what the display's own screen shows.
+The bridge therefore asks for HD first. That gives 1080p on an SCD951; it has not
+been measured on an SCD973, and a monitor that sends no HD picture is asked for
+the standard one, once per run of the bridge. The same goes for the data points nobody had
+identified - `233` and `234` at 2200 and 1600 are the **Temperature alert**
 thresholds, in hundredths of a degree. The manual settles that one: the parent
 unit's Temperature alert menu sets a High and a Low value in whole degrees, and
 warns when the room leaves that band.
@@ -258,31 +276,30 @@ how. The parent unit has a **Connection to Baby Unit** menu with two settings:
 *Direct*, where the two units talk to each other on the pairing they were given
 in the factory, and *Auto: Direct or Wi-Fi*, which picks whichever link is
 better. Only the Wi-Fi case is worth capturing. Put the parent unit on *Auto*
-and far enough from the camera that direct is no longer the better link — the
-quoted indoor range is 50 m — and both ends are then on the house network, the
+and far enough from the camera that direct is no longer the better link - the
+quoted indoor range is 50 m - and both ends are then on the house network, the
 exchange crosses the camera's own access point, and it should be the same Tuya
 LAN protocol the phone uses, readable with the `localKey` already in hand.
 
 Both links are 802.11 b/g/n on 2412-2462 MHz, so "direct" is a Wi-Fi
 association rather than a separate radio; it is still one this project holds no
 key for, so sniffing that mode would yield ciphertext. The two units are also
-paired for life — the manual states a parent unit only ever connects to the baby
-unit shipped in the same box — which is the clearest evidence yet that whatever
+paired for life - the manual states a parent unit only ever connects to the baby
+unit shipped in the same box - which is the clearest evidence yet that whatever
 authenticates it is written at manufacture.
 
 Since only the camera's side of the conversation is needed, and the camera is
 always on the house access point, the display can be anywhere once it has
-switched. Alerts are no longer among the questions that capture has to answer —
-they turned out to push over the ordinary LAN session, in DPS `212` — but the
+switched. Alerts are no longer among the questions that capture has to answer -
+they turned out to push over the ordinary LAN session, in DPS `212` - but the
 display raises them while `134` and `139` are both off, so whatever it listens
 to is not the channel the app and this integration use. The signal reading it
 draws is the other open question: no DPS holds it, and nothing in the cloud API
 would say whether it measures wifi strength or the camera-to-display link.
 
-That leaves two things outstanding: talkback, and a camera that comes up with
-local access working while it is cut off from the internet. The parent unit
-answers to both, which is why that capture is worth the walk to a neighbour's
-flat.
+That leaves one thing outstanding: a camera that comes up with local access
+working while it is cut off from the internet. The parent unit manages it, which
+is why that capture is worth the walk to a neighbour's flat.
 
 One gap belongs to neither path and is parked: a monitor that has not reached
 Tuya since it booted ignores local signalling entirely, and nothing on the LAN
@@ -345,7 +362,9 @@ The country matters. A Philips/Tuya account lives in one regional data centre an
 |---|---|---|
 | Bridge host | `localhost` | Where the bridge runs. Only change it if you host the bridge yourself, outside the add-on. The integration configures the add-on only while this is `localhost`; a bridge elsewhere is configured by hand |
 | Bridge port | `38554` | RTSP port the bridge listens on |
-| Two-way audio | off | Ask the camera for talkback. Leave it off unless a client really speaks back: requesting audio makes the monitor restart a playing lullaby |
+| Let other devices open the stream | off | The stream has no password, so only Home Assistant's own machine can open it. That is enough for dashboards and HomeKit. Turn it on for a recorder or player on another machine, or one that runs as its own app; everyone on your network can then watch |
+| Snapshot interval (minutes) | 0 | How long a snapshot is reused. 0 takes a new one every time, which starts the monitor's stream if nobody is watching |
+| Two-way audio | off | Let clients talk through the monitor. See [Two-way audio](#two-way-audio) |
 
 A wrong bridge host makes the camera entity flap between `Unavailable` and `Idle`, because Home Assistant marks a camera unavailable while its stream cannot be opened.
 
@@ -355,6 +374,30 @@ asked for, so anything not on the bridge's own machine received nothing. It now
 goes to the address the RTSP control connection came from, as RFC 2326 says it
 should. A `destination=` supplied by the client is ignored on purpose, since
 honouring one would let a caller aim the stream at a third party.
+
+### Two-way audio
+
+With the option on you can talk through the monitor, push to talk like on the
+parent unit. The monitor's speaker opens when you start to talk and closes three
+seconds after you stop. The first moment, until the speaker is open, is not
+heard.
+
+For the talk button in Home Assistant's own player:
+
+1. Turn on **Two-way audio** in the integration's options.
+2. Turn on the **Two-way audio** preview under **Settings > System > Labs**.
+3. Open Home Assistant over HTTPS; browsers give no microphone otherwise.
+
+Other clients talk over the stream's RTSP backchannel (ONVIF, G.711 at 8 kHz),
+which go2rtc supports.
+
+The monitor interrupts a playing lullaby while its speaker is open, and restarts
+it from the beginning. Watching alone never does that, whether the option is on
+or off.
+
+The voice goes over the local network, on the session that carries the picture.
+Only if the monitor refuses it there does the app open a separate cloud session
+for the talk.
 
 ## Automations
 
@@ -458,7 +501,7 @@ client.set_dps("YOUR_DEVICE_ID", {"201": "play"})   # play lullaby
 | 204 | `nightlight_color` | Color | string | rw | color string |
 | 240 | `nightlight_timer` | Auto-off timer (seconds) | value | rw | 1-5400 |
 | 241 | `light_timer_switch` | Timer enabled | bool | rw | true/false |
-| 242 | `light_timer_display` | Timer remaining (seconds) | value | ro | -1-86400 |
+| 242 | `light_timer_display` | Set length while the timer runs, 0 at its end (seconds) | value | ro | -1-86400 |
 
 #### Lullabies
 
@@ -470,9 +513,9 @@ client.set_dps("YOUR_DEVICE_ID", {"201": "play"})   # play lullaby
 | 209 | `play_volume` | Volume | value | rw | 1-100 (step 1) |
 | 243 | `lullaby_timer_switch` | Timer enabled | bool | rw | true/false |
 | 244 | `lullaby_timer` | Auto-stop timer (seconds) | value | rw | 0-5400 |
-| 245 | `lullaby_display` | Timer remaining (seconds) | value | ro | -1-86400 |
+| 245 | `lullaby_display` | Set length while the timer runs, 0 at its end (seconds) | value | ro | -1-86400 |
 | 246 | `play_state` | Current state | enum | rw | `playing`, `stopping` |
-| 248 | `play_current` | Currently playing | string | rw | JSON: `{"bizcode":"phi-no-bm","id":3542155,"errcode":0}` |
+| 248 | `play_current` | Currently playing | string | rw | JSON: `{"bizcode":"phi-no-bm","id":3542155,"errcode":0}`, on some firmwares with escaped quotes. The ids differ by firmware, see `lullaby.py` |
 | 249 | `voice_upgrade` | Custom recording update | string | rw | - |
 
 #### SenseIQ and Cry Translation
@@ -526,7 +569,7 @@ SCD973/26 (issue #74).
 | 141 | `decibel_upload` | Sound event (read-only) | string | ro | `decibel_upload` when triggered |
 | 239 | `monitor_sensitivity` | Background monitoring | enum | rw | `0`, `1`, `2`, `3` |
 
-#### Two-Way Audio
+#### Talk Data Points
 
 | ID | Code | Name | Type | Mode | Values/Range |
 |----|------|------|------|------|-------------|
@@ -546,8 +589,9 @@ SCD973/26 (issue #74).
 
 ### Video Quality
 
-Video quality is controlled via the WebRTC session, not DPS. The `rtc.config.get`
-response includes `vedioClaritys: [2, 4, 8]`:
+Video quality is controlled via the media session, not DPS. On the local path a
+control message carries it: `4` for HD, `2` for standard. On the cloud path the
+`rtc.config.get` response includes `vedioClaritys: [2, 4, 8]`:
 
 | Value | Quality |
 |-------|---------|
@@ -600,7 +644,7 @@ client.set_dps(cam_id, {
 #### Enable talkback (two-way audio)
 ```python
 client.set_dps(cam_id, {"253": "1"})  # app talking on
-# audio rides the WebRTC data channel (backchannel)
+# Only the flag. The voice needs a media session: see Two-way audio.
 ```
 
 #### Privacy mode (camera off, audio only)
@@ -656,7 +700,7 @@ is shared.
 | Connectivity | ICE, host candidates only. The monitor is always controlling and its binding success responses carry no MESSAGE-INTEGRITY |
 | Media | KCP over the same socket, two conversations: control, and one for the media whose id varies per session. Payloads are AES-128-CBC, each datagram carrying an HMAC-SHA1 trailer keyed by the SDP `aes-key` |
 | Login | `md5(password + "||" + localKey)`, in a 104-byte frame naming the user `admin` |
-| Video | H.264 arriving as RTP payloads: parameter sets whole, slices already fragmented as FU-A. One whole payload per message, once the sub-header is read correctly — it comes in two forms and only one of them states a length |
+| Video | H.264 arriving as RTP payloads: parameter sets whole, slices already fragmented as FU-A. One whole payload per message, once the sub-header is read correctly - it comes in two forms and only one of them states a length |
 | Audio | Command `0x00010005`: signed 16-bit little-endian PCM, 16 kHz mono, 640 bytes (20 ms) per unit. Forwarded as RTP L16, which is the same samples in network byte order |
 
 ### Cloud
@@ -718,17 +762,17 @@ clients that tolerate it keep video and lose audio, which is precisely what
 Home Assistant did.
 
 **A level the picture actually needs.** The monitor's parameter sets declare
-level 5.1 — the 4K ceiling — for 1280x720 at 20 fps, which is 3600 macroblocks
+level 5.1 - the 4K ceiling - for 1280x720 at 20 fps, which is 3600 macroblocks
 and fits exactly inside level 3.1. Safari sets its decoder up from the level
 WebRTC negotiated and refuses a stream claiming more, so it showed a black
 window while Chrome and Edge decoded the same bytes without complaint. The
 level is recomputed from the picture and rewritten in the parameter sets as
 they pass. It is only ever lowered, and nothing else is touched.
 
-### The parent-unit path (offline RTSP) — researched, blocked on firmware
+### The parent-unit path (offline RTSP): researched, blocked on firmware
 
 The local WebRTC path above still needs the monitor to have reached the Tuya
-cloud once since boot. The dedicated **parent unit** has no such dependency — it
+cloud once since boot. The dedicated **parent unit** has no such dependency - it
 shows video with the camera on a network with no internet at all (confirmed on a
 hotel Wi-Fi). That makes its protocol the obvious candidate for truly
 offline-capable video, so it was reverse-engineered end to end. The conclusion
@@ -741,7 +785,7 @@ records what it is, so nobody has to rediscover it.
 streaming session on 2.4 GHz channel 11. The pairing moment runs on the camera's
 own SoftAP, but immediately afterwards the camera and parent unit run the **same
 6000 + RTSP session over the home Wi-Fi**, so the whole exchange was recovered by
-decrypting that Wi-Fi with its WPA2 passphrase (`airdecap-ng`) — no device had to
+decrypting that Wi-Fi with its WPA2 passphrase (`airdecap-ng`) - no device had to
 be opened.
 
 **Roles and ports.** The **camera is the server**, the **parent unit is the
@@ -751,7 +795,7 @@ client** (it opens all three connections and pulls the stream):
 |---|---|
 | UDP 6100 | Parent unit probes for the camera's SoftAP (`phi_<token><camMAC>`); falls through to Wi-Fi |
 | TCP 8684 | Registration / time-sync keepalive, `55aa 7e7f` framing, ~5 s |
-| TCP 6000 | Binary auth handshake, `55aa 7e7f` framing, AES-ECB bodies — the gate for 554 |
+| TCP 6000 | Binary auth handshake, `55aa 7e7f` framing, AES-ECB bodies - the gate for 554 |
 | TCP 554 | Standard RTSP (`rtsp://<cam>/av2_0`), plaintext control, **encrypted media** |
 
 **The pairing QR.** Re-pairing is a button combo on the parent unit: it shows a
@@ -762,11 +806,11 @@ The payload is custom JSON, **not** a standard Wi-Fi QR:
 {"dev":"pu", "si":"phi_C01004FDBAF3", "pd":"qI5K3j4FiGKFJYLYG1x4xA==", "ver":"001"}
 ```
 
-- `dev` — the device showing it (`pu`).
-- `si` — the direct-link SoftAP SSID. Its middle token rotates every pairing
+- `dev` - the device showing it (`pu`).
+- `si` - the direct-link SoftAP SSID. Its middle token rotates every pairing
   (`C01742` → `C01004` → …); only the trailing `FDBAF3` (a device MAC tail) is stable.
-- `pd` — base64 of **16 random bytes**, fresh every re-pair. The only secret in the QR.
-- `ver` — payload format version (`001`).
+- `pd` - base64 of **16 random bytes**, fresh every re-pair. The only secret in the QR.
+- `ver` - payload format version (`001`).
 
 **The 6000 handshake** (`55 aa 7e 7f | crc16(2, LE) | len(2, LE, total) | op(1) |
 flag(1) | seq(1) | body`): the checksum is CRC-16/CCITT, poly `0x1021`,
@@ -775,7 +819,7 @@ Bodies are 16-byte-aligned AES-ECB blocks (`op2d` repeats identical ciphertext,
 which is the ECB signature). Two values travel in the clear: `op01` carries a
 16-byte **session token** plus the ASCII version `"0110"`, and `op30` carries a
 16-byte value that reappears verbatim as the RTSP `NO2:` header (base64). `op03`
-is a larger blob that is **byte-identical from both sides** — a shared secret
+is a larger blob that is **byte-identical from both sides** - a shared secret
 under ECB.
 
 **RTSP is plaintext; the media is not.** `OPTIONS` / `DESCRIBE` / `SETUP` ×2 /
@@ -783,8 +827,8 @@ under ECB.
 header on `DESCRIBE`. The SDP is readable: H.264 `profile-level-id=4D0033` with
 `sprop-parameter-sets`, plus `L16/16000` audio. There is **no `a=aes-key`** (the
 cloud path has one; this path does not). Media returns as RTSP-interleaved RTP.
-The RTP/NAL **framing is plaintext** — RTP headers, FU-A fragmentation, and the
-PPS (`28ee3c80`, matching the SDP) are all intact — but the **H.264 slice RBSP is
+The RTP/NAL **framing is plaintext** - RTP headers, FU-A fragmentation, and the
+PPS (`28ee3c80`, matching the SDP) are all intact - but the **H.264 slice RBSP is
 AES-ECB-encrypted**. This was proven on a cleanly decrypted capture: a
 reassembled IDR slice has entropy 7.984 bits/byte with **zero** `00 00 03`
 emulation-prevention bytes in 11 KB (real H.264 would have several); the in-band
@@ -803,13 +847,13 @@ standard modes and derivations:
   `aircrack-ng` all fail against a matched-session handshake. The PSK is a fixed
   firmware constant both units share.
 - **`pd`, the Tuya `localKey`, the `op01` token and the `NO2`/`op30` value are
-  none of them the media/6000 AES key** — not directly, nor via any MD5/SHA/XOR
+  none of them the media/6000 AES key** - not directly, nor via any MD5/SHA/XOR
   combination, in AES-ECB or CBC-with-IV-prefix.
 
 **Conclusion.** The parent-unit path is genuinely offline-capable and completely
 characterised, but viewing it needs the media/6000 AES key, which is a **static
 constant baked into the camera/parent-unit firmware** (the `ysp` / sky-light ODM
-module — not the phone app, which uses the cloud WebRTC path). The only unlocks
+module - not the phone app, which uses the cloud WebRTC path). The only unlocks
 left are a **UART/SPI firmware dump** (deterministic) or an **OTA version-spoof**
 to obtain a firmware image (risky on a live baby monitor). Until then, offline
 video stays on the cloud-at-boot WebRTC path above. Full working notes are in

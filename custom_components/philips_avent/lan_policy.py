@@ -20,14 +20,27 @@ DATA_TIMEOUT = 600.0
 # Delay before retrying a connection, from the second consecutive failure on.
 RECONNECT_DELAY = 15.0
 
+# Longest a start waits for the first LAN attempt before it turns to the cloud. A
+# monitor at its stored address answers within a second or two; one that moved is
+# found by a broadcast scan, and tinytuya listens 18 seconds for that.
+LOCAL_START_TIMEOUT = 45.0
+
 # tinytuya error codes (see tinytuya.core.error_helper). Only the connection
-# ones mean the socket is gone; 904 says a frame could not be parsed, which the
-# monitor also produces for stray keep-alive acks, and dropping the connection
-# over one of those is what kept the camera entity churning (issue #62).
+# ones mean the socket is gone. 902 is a request nobody answered through all of
+# tinytuya's own retries: a monitor that lost power says nothing at all, and
+# taking that silence for a live session kept its last state on show. 904 says a
+# frame could not be parsed, which the monitor also produces for stray keep-alive
+# acks, and dropping the connection over one of those is what kept the camera
+# entity churning (issue #62).
 LAN_ERR_CONNECT = "901"
+LAN_ERR_TIMEOUT = "902"
 LAN_ERR_PAYLOAD = "904"
 LAN_ERR_OFFLINE = "905"
-CONNECTION_ERRORS = frozenset({LAN_ERR_CONNECT, LAN_ERR_OFFLINE})
+LAN_ERR_KEY = "914"
+CONNECTION_ERRORS = frozenset({LAN_ERR_CONNECT, LAN_ERR_TIMEOUT, LAN_ERR_OFFLINE})
+# A write that ended in one of these never reached the monitor. An answer that
+# could not be read (904) is still an answer, so that write counts as delivered.
+UNDELIVERED_ERRORS = CONNECTION_ERRORS | {LAN_ERR_KEY}
 
 # Reconnect once this many unparseable frames arrive in a row.
 MAX_PAYLOAD_ERRORS = 3
@@ -36,6 +49,15 @@ MAX_PAYLOAD_ERRORS = 3
 def is_connection_error(err_code: str | None) -> bool:
     """True when a tinytuya error code means the LAN socket is unusable."""
     return str(err_code or "") in CONNECTION_ERRORS
+
+
+def write_delivered(result: object) -> bool:
+    """Whether the monitor took a write, from what tinytuya's set_value returned.
+
+    tinytuya reports a failure in the return value and raises nothing, and an
+    empty acknowledgement comes back as None.
+    """
+    return not isinstance(result, dict) or str(result.get("Err") or "") not in UNDELIVERED_ERRORS
 
 
 def should_reconnect(err_code: str | None, consecutive_payload_errors: int) -> bool:
