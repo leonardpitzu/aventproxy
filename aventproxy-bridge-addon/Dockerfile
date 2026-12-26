@@ -1,7 +1,7 @@
 # The Supervisor builds this on the Home Assistant host, natively for that
 # host's architecture, with the app folder as the Docker context — which is why
 # the Go module lives alongside this file rather than at the repo root.
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.27-bookworm AS builder
 
 ARG BUILD_VERSION=dev
 WORKDIR /src
