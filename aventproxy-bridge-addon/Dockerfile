@@ -1,7 +1,7 @@
 # The Supervisor builds this on the Home Assistant host, natively for that
 # host's architecture, with the app folder as the Docker context — which is why
 # the Go module lives alongside this file rather than at the repo root.
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.27-bookworm AS builder
 
 ARG BUILD_VERSION=dev
 WORKDIR /src
@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Multi-platform manifest, so one tag covers both amd64 and aarch64. Alpine,
 # not Debian: the bridge is a static CGO_ENABLED=0 binary, so the runtime layer
 # only has to supply a shell and CA certificates.
-FROM ghcr.io/home-assistant/base:3.22
+FROM ghcr.io/home-assistant/base:3.24
 
 LABEL \
     org.opencontainers.image.title="Philips Avent WebRTC Bridge" \
