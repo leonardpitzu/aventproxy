@@ -9,7 +9,7 @@ pytest-cov
 pytest-homeassistant==2026.12.0
 # The plugin patches habluetooth internals but leaves it unpinned; this is the
 # version Home Assistant 2026.12.0 pins (habluetooth 10 dropped util.recover_adapter)
-habluetooth==7.2.1
+habluetooth==10.0.1
 ruff==0.17.6
 # Declared in manifest.json; lan.py imports it at module level
 tinytuya>=1.15.0
