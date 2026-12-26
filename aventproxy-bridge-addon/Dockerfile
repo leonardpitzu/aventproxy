@@ -21,7 +21,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # Multi-platform manifest, so one tag covers both amd64 and aarch64. Alpine,
 # not Debian: the bridge is a static CGO_ENABLED=0 binary, so the runtime layer
 # only has to supply a shell and CA certificates.
-FROM ghcr.io/home-assistant/base:3.22
+FROM ghcr.io/home-assistant/base:3.24
 
 LABEL \
     org.opencontainers.image.title="Philips Avent WebRTC Bridge" \
